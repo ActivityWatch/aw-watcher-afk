@@ -4,8 +4,8 @@ import os
 import sys
 import time
 import unittest
+import unittest.mock
 from types import SimpleNamespace
-from unittest import mock
 
 from aw_watcher_afk.listeners import KeyboardListener
 
@@ -36,7 +36,7 @@ class X11KeyTests(unittest.TestCase):
             Listener=backend,
             KeyCode=SimpleNamespace(from_vk=lambda vk: SimpleNamespace(vk=vk)),
         )
-        with mock.patch.dict(
+        with unittest.mock.patch.dict(
             sys.modules, {"pynput": SimpleNamespace(keyboard=keyboard)}
         ):
             listener = KeyboardListener()
@@ -102,22 +102,35 @@ class LiveX11KeyTests(unittest.TestCase):
         letter = connection.keysym_to_keycode(XK.string_to_keysym("a"))
         shift = connection.keysym_to_keycode(XK.string_to_keysym("Shift_L"))
 
-        def send(down, key):
+        def send(down, key, presses, held):
             fake_input(connection, X.KeyPress if down else X.KeyRelease, key)
             connection.sync()
-            # RECORD callbacks arrive asynchronously on pynput's thread.
-            time.sleep(0.1)
+            # X sync does not wait for pynput's RECORD callback thread. Wait
+            # for both the count and held-key state before sending the next
+            # event, without consuming/resetting the aggregate via next_event.
+            deadline = time.monotonic() + 3
+            while True:
+                with listener._held_keys_lock:
+                    state = (listener.event_data["presses"], len(listener._held_keys))
+                if state == (presses, held):
+                    return
+                if time.monotonic() >= deadline:
+                    self.fail(
+                        "Timed out waiting for X11 callbacks: "
+                        f"expected {(presses, held)}, got {state} (presses, held)"
+                    )
+                time.sleep(0.01)
 
         try:
-            send(True, letter)
-            send(True, shift)
-            send(False, letter)
-            send(False, shift)
+            send(True, letter, presses=1, held=1)
+            send(True, shift, presses=2, held=2)
+            send(False, letter, presses=2, held=1)
+            send(False, shift, presses=2, held=0)
             self.assertEqual(listener.next_event()["presses"], 2)
             self.assertFalse(listener.has_new_event())
-            for _ in range(3):
-                send(True, letter)
-                send(False, letter)
+            for presses in range(1, 4):
+                send(True, letter, presses=presses, held=1)
+                send(False, letter, presses=presses, held=0)
             self.assertEqual(listener.next_event()["presses"], 3)
             self.assertFalse(listener.has_new_event())
         finally:
