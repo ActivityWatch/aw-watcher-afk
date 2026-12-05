@@ -45,9 +45,9 @@ def _key_identity(key):
     character if set, otherwise the virtual key code), so the press and release
     of the same physical key can yield objects that compare unequal — e.g. a
     character key pressed with a modifier may carry a different ``char`` on
-    release. Prefer the platform virtual key code, which is stable for a given
-    physical key; fall back to the key itself for keys without one (e.g. the
-    ``Key`` enum members used for modifiers).
+    release. Prefer the platform virtual key code (on X11, start() replaces
+    pynput's modifier-dependent keysym with the raw X keycode). Fall back to
+    the character or key itself for keys without a virtual key code.
     """
     vk = getattr(key, "vk", None)
     if vk is not None:
@@ -86,7 +86,18 @@ class KeyboardListener(EventFactory):
     def start(self):
         from pynput import keyboard
 
-        self._listener = keyboard.Listener(
+        listener_type = keyboard.Listener
+        if listener_type.__module__ == "pynput.keyboard._xorg":
+            # pynput's X11 vk is a keysym, NOT a physical keycode: Shift,
+            # AltGr or a layout change can change it before release. This
+            # aggregate listener needs no character translation. Keep the
+            # raw X keycode for every key, including modifiers and dead keys.
+            class XorgKeycodeListener(listener_type):
+                def _event_to_key(self, display, event):
+                    return keyboard.KeyCode.from_vk(event.detail)
+
+            listener_type = XorgKeycodeListener
+        self._listener = listener_type(
             on_press=self.on_press, on_release=self.on_release
         )
         self._listener.start()
