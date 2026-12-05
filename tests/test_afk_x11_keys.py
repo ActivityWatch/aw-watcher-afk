@@ -2,6 +2,7 @@
 
 import os
 import sys
+import threading
 import time
 import unittest
 import unittest.mock
@@ -93,11 +94,19 @@ class X11KeyTests(unittest.TestCase):
 class LiveX11KeyTests(unittest.TestCase):
     def test_shift_rollover_through_real_pynput_listener(self):
         from Xlib import X, XK, display
+        from Xlib.ext import record
         from Xlib.ext.xtest import fake_input
+        from pynput import keyboard
 
         listener = KeyboardListener()
-        listener.start()
-        listener._listener.wait()
+        recording = threading.Event()
+        original_handler = keyboard.Listener._handler
+
+        def record_handler(backend, reply):
+            if reply.category == record.StartOfData:
+                recording.set()
+            return original_handler(backend, reply)
+
         connection = display.Display()
         letter = connection.keysym_to_keycode(XK.string_to_keysym("a"))
         shift = connection.keysym_to_keycode(XK.string_to_keysym("Shift_L"))
@@ -122,6 +131,14 @@ class LiveX11KeyTests(unittest.TestCase):
                 time.sleep(0.01)
 
         try:
+            # pynput marks itself ready BEFORE enabling RECORD. StartOfData
+            # acknowledges the server subscription, so no input is sent early.
+            with unittest.mock.patch.object(
+                keyboard.Listener, "_handler", record_handler
+            ):
+                listener.start()
+                listener._listener.wait()
+                self.assertTrue(recording.wait(10), "X11 RECORD subscription timed out")
             send(True, letter, presses=1, held=1)
             send(True, shift, presses=2, held=2)
             send(False, letter, presses=2, held=1)
