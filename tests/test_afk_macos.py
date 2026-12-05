@@ -11,10 +11,12 @@ class MacOSIdleTests(unittest.TestCase):
     def setUp(self):
         macos._warned_stale = False
 
-    def idle(self, cg, hid):
+    def idle(self, cg, hid, on_console=True):
         with patch.object(
             macos, "CGEventSourceSecondsSinceLastEventType", return_value=cg
-        ), patch.object(macos, "_hid_idle_seconds", return_value=hid):
+        ), patch.object(macos, "_hid_idle_seconds", return_value=hid), patch.object(
+            macos, "_on_console", return_value=on_console
+        ):
             return macos.seconds_since_last_input()
 
     def test_stuck_coregraphics_counter_falls_back_to_hid_idle_time(self):
@@ -29,6 +31,11 @@ class MacOSIdleTests(unittest.TestCase):
     def test_unavailable_hid_idle_time_uses_coregraphics(self):
         self.assertEqual(self.idle(cg=42.0, hid=None), 42.0)
 
+    def test_off_console_session_ignores_system_wide_hid_idle_time(self):
+        # Another user is in front (or a remote session): HIDIdleTime would
+        # reflect their input, so keep the CoreGraphics value as before.
+        self.assertEqual(self.idle(cg=900.0, hid=0.5, on_console=False), 900.0)
+
     def test_real_hid_idle_time_is_readable(self):
         hid = macos._hid_idle_seconds()
         self.assertIsNotNone(hid)
@@ -37,31 +44,30 @@ class MacOSIdleTests(unittest.TestCase):
 
 @unittest.skipUnless(platform.system() == "Darwin", "macOS only")
 class MacOSSessionTests(unittest.TestCase):
-    def locked(self, session):
-        with patch.object(
-            macos, "CGSessionCopyCurrentDictionary", return_value=session
-        ):
-            return macos.is_screen_locked()
-
-    def test_session_on_console_and_unlocked(self):
-        self.assertFalse(self.locked({"kCGSSessionOnConsoleKey": True}))
+    def session(self, d):
+        return patch.object(macos, "CGSessionCopyCurrentDictionary", return_value=d)
 
     def test_screen_locked(self):
-        self.assertTrue(
-            self.locked(
-                {"kCGSSessionOnConsoleKey": True, "CGSSessionScreenIsLocked": True}
-            )
-        )
+        with self.session({"CGSSessionScreenIsLocked": True}):
+            self.assertTrue(macos.is_screen_locked())
+        with self.session({"kCGSSessionOnConsoleKey": True}):
+            self.assertFalse(macos.is_screen_locked())
 
-    def test_session_switched_away_counts_as_locked(self):
-        # Fast user switching: another user is in front of this session.
-        self.assertTrue(self.locked({"kCGSSessionOnConsoleKey": False}))
+    def test_off_console_session_is_not_treated_as_locked(self):
+        with self.session({"kCGSSessionOnConsoleKey": False}):
+            self.assertFalse(macos.is_screen_locked())
+            self.assertFalse(macos._on_console())
 
-    def test_missing_console_key_is_not_locked(self):
-        self.assertFalse(self.locked({"kCGSessionLoginDoneKey": True}))
+    def test_on_console(self):
+        with self.session({"kCGSSessionOnConsoleKey": True}):
+            self.assertTrue(macos._on_console())
 
-    def test_no_session(self):
-        self.assertFalse(self.locked(None))
+    def test_missing_key_or_session_counts_as_on_console(self):
+        with self.session({"kCGSessionLoginDoneKey": True}):
+            self.assertTrue(macos._on_console())
+        with self.session(None):
+            self.assertTrue(macos._on_console())
+            self.assertFalse(macos.is_screen_locked())
 
 
 if __name__ == "__main__":
