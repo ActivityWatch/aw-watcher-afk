@@ -16,6 +16,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 try:
     from Xlib import error
@@ -123,15 +124,51 @@ class CompatXauthorityTest(unittest.TestCase):
     def test_unsupported_protocol_is_rejected(self):
         self.assertRejected(record(WILD, HOST, b"", COOKIE, name=b"OTHER-AUTH"))
 
-    def test_install_is_used_by_xlib_connections(self):
+    def connect_auth(self, *records, protocol="unix", dno=0):
+        """Run python-xlib's real connection auth lookup after install()."""
         from Xlib.support import unix_connect
 
         original = xlib_xauth.Xauthority
         self.addCleanup(setattr, xlib_xauth, "Xauthority", original)
         xauth.install()
-        xauth.install()
-        self.assertIs(xlib_xauth.Xauthority, xauth.CompatXauthority)
-        self.assertIs(unix_connect.xauth.Xauthority, xauth.CompatXauthority)
+        path = Path(self._dir.name) / "Xauthority"
+        path.write_bytes(b"".join(records))
+        sock = mock.Mock()
+        sock.getpeername.return_value = ("127.0.0.1", 6000 + dno)
+        with mock.patch.dict(os.environ, {"XAUTHORITY": str(path)}):
+            return unix_connect.new_get_auth(sock, "", protocol, "", dno)
+
+    def test_install_reaches_xlib_connection_lookup(self):
+        # Fails if python-xlib binds the class at import instead of call time.
+        host = socket.gethostname().encode()
+        self.assertEqual(
+            self.connect_auth(record(WILD, STALE_HOST, b"", COOKIE)), (MIT, COOKIE)
+        )
+        self.assertEqual(
+            self.connect_auth(record(LOCAL, host, b"", COOKIE)), (MIT, COOKIE)
+        )
+
+    def test_localhost_display_prefers_exact_local_record_over_wildcard(self):
+        # DISPLAY=localhost:10 (ssh forwarding): python-xlib retries a loopback
+        # miss as FamilyLocal + hostname. The wildcard must not pre-empt it.
+        host = socket.gethostname().encode()
+        self.assertEqual(
+            self.connect_auth(
+                record(LOCAL, host, b"10", COOKIE),
+                record(WILD, STALE_HOST, b"", OTHER),
+                protocol="tcp",
+                dno=10,
+            ),
+            (MIT, COOKIE),
+        )
+
+    def test_localhost_display_still_falls_back_to_wildcard(self):
+        self.assertEqual(
+            self.connect_auth(
+                record(WILD, STALE_HOST, b"", COOKIE), protocol="tcp", dno=10
+            ),
+            (MIT, COOKIE),
+        )
 
 
 @unittest.skipUnless(
