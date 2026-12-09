@@ -120,21 +120,26 @@ class AFKWatcher:
                     continue
                 locked = is_screen_locked()
                 if self.media is not None:
+                    if not locked:
+                        seen_ago = self.media.seconds_since_seen(seconds_since_input)
+                        if seen_ago is not None:
+                            observed = now - timedelta(seconds=seen_ago)
+                            media_last_seen = max(media_last_seen or observed, observed)
+                    if media_last_seen is not None:
+                        # Media counts as activity at the moment it was last
+                        # observed, so AFK later starts there rather than being
+                        # backdated over the media interval. This also runs on
+                        # the poll that detects a lock, so the lock-triggered
+                        # AFK starts at the lock, not at the last real input.
+                        seconds_since_input = min(
+                            seconds_since_input,
+                            (now - media_last_seen).total_seconds(),
+                        )
                     if locked:
                         # Lock always wins, and media seen before the lock must
                         # not backdate presence into the locked interval.
                         self.media.reset()
                         media_last_seen = None
-                    elif self.media.active(seconds_since_input):
-                        media_last_seen = now
-                    if media_last_seen is not None:
-                        # Media counts as activity at the moment it was last
-                        # observed, so AFK later starts there rather than being
-                        # backdated over the media interval.
-                        seconds_since_input = min(
-                            seconds_since_input,
-                            (now - media_last_seen).total_seconds(),
-                        )
                 last_input = now - timedelta(seconds=seconds_since_input)
                 # An event starting before the not-afk event it follows cannot
                 # merge into it and is stored separately (see aw-watcher-afk#61).

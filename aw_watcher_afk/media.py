@@ -6,7 +6,7 @@ feeds the helpers here, so this module is importable (and testable) anywhere.
 
 import logging
 import time
-from typing import Callable, Dict, Iterable, List, Mapping, Optional
+from typing import Callable, Iterable, Mapping, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -94,16 +94,20 @@ class MediaPresence:
         """Forget any cached result (e.g. when the screen locks)."""
         self._cached = None
 
-    def active(self, idle_seconds: float) -> bool:
+    def seconds_since_seen(self, idle_seconds: float) -> Optional[float]:
+        """Seconds since media was last actually observed, or None if not playing.
+
+        A cached positive result reports the age of the probe that saw it, so a
+        stale cache never extends presence past what was really observed.
+        """
         if idle_seconds < self.probe_after:
-            return False
+            return None
         now = self._clock()
-        if self._cached is not None and now - self._cached_at < self.cache_seconds:
-            return self._cached
-        try:
-            result = bool(self._probe())
-        except Exception:
-            logger.exception("media probe failed; using ordinary idle detection")
-            result = False
-        self._cached, self._cached_at = result, now
-        return result
+        if self._cached is None or now - self._cached_at >= self.cache_seconds:
+            try:
+                result = bool(self._probe())
+            except Exception:
+                logger.exception("media probe failed; using ordinary idle detection")
+                result = False
+            self._cached, self._cached_at = result, now
+        return now - self._cached_at if self._cached else None

@@ -32,8 +32,8 @@ class HolderTests(unittest.TestCase):
         p102=(101, "grandchild"),
         p200=(1, "Music"),
         p300=(100, "caffeinate"),
-        p301=(1, "runningboardd"),
-        p302=(1, "WindowServer"),
+        p301=(100, "runningboardd"),
+        p302=(100, "WindowServer"),
     )
 
     def holds(self, assertions):
@@ -68,8 +68,8 @@ class HolderTests(unittest.TestCase):
         self.assertFalse(self.holds({200: [proxied]}))
 
     def test_excluded_holders_never_count(self):
-        # caffeinate is a direct child of the foreground app; the others could
-        # be matched only by name.
+        # All three are direct children of the foreground app, so only their
+        # names keep them out.
         for pid in (300, 301, 302):
             self.assertFalse(self.holds({pid: [ASSERT_ON]}), pid)
 
@@ -91,35 +91,36 @@ class MediaPresenceTests(unittest.TestCase):
 
     def test_no_probe_while_input_is_recent(self):
         media = self.make([True])
-        self.assertFalse(media.active(30.0))
+        self.assertIsNone(media.seconds_since_seen(30.0))
         self.assertEqual(self.calls, 0)
 
     def test_probe_is_cached(self):
         media = self.make([True, False])
-        self.assertTrue(media.active(90.0))
+        self.assertEqual(media.seconds_since_seen(90.0), 0.0)
         self.clock += 10
-        self.assertTrue(media.active(95.0))
+        # Cached positive reports when the probe actually saw media.
+        self.assertEqual(media.seconds_since_seen(95.0), 10.0)
         self.assertEqual(self.calls, 1)
         self.clock += 6
-        self.assertFalse(media.active(101.0))
+        self.assertIsNone(media.seconds_since_seen(101.0))
         self.assertEqual(self.calls, 2)
 
     def test_reset_drops_cache(self):
         media = self.make([True, False])
-        self.assertTrue(media.active(90.0))
+        self.assertEqual(media.seconds_since_seen(90.0), 0.0)
         media.reset()
-        self.assertFalse(media.active(90.0))
+        self.assertIsNone(media.seconds_since_seen(90.0))
         self.assertEqual(self.calls, 2)
 
     def test_probe_failure_means_no_media(self):
         media = self.make([OSError("boom")])
         with self.assertLogs("aw_watcher_afk.media", level="ERROR"):
-            self.assertFalse(media.active(90.0))
+            self.assertIsNone(media.seconds_since_seen(90.0))
 
     def test_short_timeout_probes_before_going_afk(self):
         media = self.make([True], timeout=20)
         # With a 20s timeout a blind 60s interval would never probe.
-        self.assertTrue(media.active(10.0))
+        self.assertEqual(media.seconds_since_seen(10.0), 0.0)
 
 
 class SteppingDatetime(datetime):
@@ -138,8 +139,11 @@ class ScriptedMedia:
         self.answers = list(answers)
         self.resets = 0
 
-    def active(self, idle_seconds):
-        return self.answers.pop(0)
+    def seconds_since_seen(self, idle_seconds):
+        answer = self.answers.pop(0)
+        if answer is True:
+            return 0.0
+        return None if answer is False else answer
 
     def reset(self):
         self.resets += 1
@@ -220,6 +224,30 @@ class MediaLoopTests(unittest.TestCase):
         # never inside the locked interval.
         self.assertEqual([c.args[0] for c in calls[-2:]], [True, False])
         self.assertEqual(calls[-1].kwargs["timestamp"], self.at(7) + MS)
+
+    def test_lock_after_media_beyond_timeout_starts_afk_at_lock(self):
+        # Media kept the user active for ten minutes without input; locking must
+        # not backdate AFK over that watched time.
+        samples = [(300.0 + POLL_TIME * i, False, True) for i in range(120)] + [
+            (900.0, True, False)
+        ]
+        calls = self.run_loop(samples)
+
+        afk_pings = [c for c in calls if c.args[0]]
+        self.assertEqual(afk_pings[0].kwargs["timestamp"], self.at(120) + MS)
+
+    def test_stale_cached_media_does_not_extend_presence(self):
+        # The probe saw media only at poll 0; later polls reuse the cache, which
+        # reports how old that observation is. After it stops, AFK starts there.
+        seen = [(300.0, False, True)]
+        cached = [
+            (300.0 + POLL_TIME * i, False, float(POLL_TIME * i)) for i in range(1, 3)
+        ]
+        silent = [(300.0 + POLL_TIME * i, False, False) for i in range(3, 60)]
+        calls = self.run_loop(seen + cached + silent)
+
+        afk_pings = [c for c in calls if c.args[0]]
+        self.assertEqual(afk_pings[0].kwargs["timestamp"], self.at(0) + MS)
 
     def test_media_seen_before_lock_is_forgotten(self):
         samples = [(100.0, False, True), (110.0, True, True), (115.0, False, False)]

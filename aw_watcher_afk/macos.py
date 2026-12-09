@@ -42,7 +42,7 @@ def _assertions_by_pid() -> Dict[int, list]:
     )
     namespace: dict = {}
     objc.loadBundleFunctions(
-        iokit, namespace, [("IOPMCopyAssertionsByProcess", b"i^@")]
+        iokit, namespace, [("IOPMCopyAssertionsByProcess", b"io^@")]
     )
     result = namespace["IOPMCopyAssertionsByProcess"](None)
     status, assertions = result if isinstance(result, tuple) else (0, result)
