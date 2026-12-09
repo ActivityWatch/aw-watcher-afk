@@ -28,12 +28,18 @@ class MacOSProbeTests(unittest.TestCase):
     def test_probe_returns_a_bool_or_fails_loudly(self):
         from aw_watcher_afk.macos import frontmost_app_keeps_display_awake
 
-        try:
-            result = frontmost_app_keeps_display_awake()
-        except AttributeError:
-            # Headless runners can have no frontmost application.
-            return
-        self.assertIsInstance(result, bool)
+        from AppKit import NSWorkspace
+
+        if NSWorkspace.sharedWorkspace().frontmostApplication() is None:
+            self.skipTest("No frontmost application in this macOS session")
+        # Do not swallow AttributeError from a broken native binding.
+        self.assertIsInstance(frontmost_app_keeps_display_awake(), bool)
+
+    def test_copy_output_is_marked_cfretained(self):
+        from aw_watcher_afk.macos import _assertions_function
+
+        metadata = _assertions_function().__metadata__()
+        self.assertTrue(metadata["arguments"][0]["already_cfretained"])
 
 
 if __name__ == "__main__":
