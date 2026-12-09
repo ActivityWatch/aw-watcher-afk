@@ -2,7 +2,7 @@ import logging
 import os
 import platform
 from datetime import datetime, timedelta, timezone
-from time import sleep
+from time import monotonic, sleep
 from typing import Optional
 
 from aw_client import ActivityWatchClient
@@ -96,7 +96,7 @@ class AFKWatcher:
         # last_input, which still predates the lock.
         not_afk_start: Optional[datetime] = None
         # Last time the frontmost app was observed keeping the display awake.
-        media_last_seen: Optional[datetime] = None
+        media_last_seen: Optional[float] = None
         while True:
             try:
                 if system in ["Darwin", "Linux"] and os.getppid() != self._initial_ppid:
@@ -120,10 +120,11 @@ class AFKWatcher:
                     continue
                 locked = is_screen_locked()
                 if self.media is not None:
+                    media_now = monotonic()
                     if not locked:
                         seen_ago = self.media.seconds_since_seen(seconds_since_input)
                         if seen_ago is not None:
-                            observed = now - timedelta(seconds=seen_ago)
+                            observed = media_now - seen_ago
                             media_last_seen = max(media_last_seen or observed, observed)
                     if media_last_seen is not None:
                         # Media counts as activity at the moment it was last
@@ -133,7 +134,7 @@ class AFKWatcher:
                         # AFK starts at the lock, not at the last real input.
                         seconds_since_input = min(
                             seconds_since_input,
-                            (now - media_last_seen).total_seconds(),
+                            media_now - media_last_seen,
                         )
                     if locked:
                         # Lock always wins, and media seen before the lock must

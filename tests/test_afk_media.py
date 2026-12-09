@@ -158,7 +158,7 @@ class ScriptedMedia:
 
 
 class MediaLoopTests(unittest.TestCase):
-    def run_loop(self, samples):
+    def run_loop(self, samples, datetime_class=SteppingDatetime):
         """samples: (seconds_since_input, locked, media_active) per poll."""
         SteppingDatetime.calls = 0
         watcher = object.__new__(AFKWatcher)
@@ -168,7 +168,14 @@ class MediaLoopTests(unittest.TestCase):
         idle = [s[0] for s in samples] + [KeyboardInterrupt()]
         locked = [s[1] for s in samples]
         with ExitStack() as stack:
-            stack.enter_context(patch("aw_watcher_afk.afk.datetime", SteppingDatetime))
+            stack.enter_context(patch("aw_watcher_afk.afk.datetime", datetime_class))
+            stack.enter_context(
+                patch(
+                    "aw_watcher_afk.afk.monotonic",
+                    create=True,
+                    side_effect=lambda: POLL_TIME * (SteppingDatetime.calls - 1),
+                )
+            )
             stack.enter_context(
                 patch("aw_watcher_afk.afk.seconds_since_last_input", side_effect=idle)
             )
@@ -256,6 +263,22 @@ class MediaLoopTests(unittest.TestCase):
 
         afk_pings = [c for c in calls if c.args[0]]
         self.assertEqual(afk_pings[0].kwargs["timestamp"], self.at(0) + MS)
+
+    def test_clock_rollback_does_not_extend_media_presence(self):
+        class RolledBackDatetime(SteppingDatetime):
+            @classmethod
+            def now(cls, tz=None):
+                now = SteppingDatetime.now(tz)
+                if SteppingDatetime.calls > 1:
+                    now -= timedelta(hours=1)
+                return now
+
+        samples = [(300.0, False, True)] + [
+            (300.0 + POLL_TIME * i, False, False) for i in range(1, 50)
+        ]
+        calls = self.run_loop(samples, datetime_class=RolledBackDatetime)
+        self.assertTrue(any(c.args[0] for c in calls))
+        self.assertTrue(calls[-1].args[0])
 
     def test_media_seen_before_lock_is_forgotten(self):
         samples = [(100.0, False, True), (110.0, True, True), (115.0, False, False)]
