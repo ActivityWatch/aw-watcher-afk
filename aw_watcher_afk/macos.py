@@ -1,5 +1,6 @@
 import os
 import subprocess
+from functools import lru_cache
 from typing import Dict
 
 from Quartz.CoreGraphics import (
@@ -39,7 +40,8 @@ def _foreground_pid() -> int:
     return int(app.processIdentifier())
 
 
-def _assertions_by_pid() -> Dict[int, list]:
+@lru_cache(maxsize=1)
+def _assertions_function():
     import objc
 
     iokit = objc.loadBundle(
@@ -49,10 +51,24 @@ def _assertions_by_pid() -> Dict[int, list]:
     )
     namespace: dict = {}
     objc.loadBundleFunctions(
-        iokit, namespace, [("IOPMCopyAssertionsByProcess", b"io^@")]
+        iokit,
+        namespace,
+        [
+            (
+                "IOPMCopyAssertionsByProcess",
+                b"io^@",
+                None,
+                # Copy returns a +1 CFDictionary through argument 0. Let the
+                # bridge balance that reference when its proxy is released.
+                {"arguments": {0: {"already_cfretained": True}}},
+            )
+        ],
     )
-    result = namespace["IOPMCopyAssertionsByProcess"](None)
-    status, assertions = result if isinstance(result, tuple) else (0, result)
+    return namespace["IOPMCopyAssertionsByProcess"]
+
+
+def _assertions_by_pid() -> Dict[int, list]:
+    status, assertions = _assertions_function()(None)
     if status != 0 or assertions is None:
         raise OSError(f"IOPMCopyAssertionsByProcess failed: {status}")
     return {int(pid): list(items) for pid, items in assertions.items()}

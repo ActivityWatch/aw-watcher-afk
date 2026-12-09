@@ -50,5 +50,27 @@ class ForegroundBindingTests(unittest.TestCase):
         self.assertEqual(loop.runUntilDate_.call_count, 2)
 
 
+class AssertionBindingTests(unittest.TestCase):
+    def test_copy_output_ownership_and_cached_loader(self):
+        macos = load_macos()
+        objc = Mock()
+        assertion = {"AssertType": "PreventUserIdleDisplaySleep", "AssertLevel": 1}
+        native = Mock(return_value=(0, {"42": [assertion]}))
+
+        def load(bundle, namespace, functions):
+            descriptor = functions[0]
+            self.assertEqual(descriptor[:2], ("IOPMCopyAssertionsByProcess", b"io^@"))
+            self.assertEqual(len(descriptor), 4, "Copy out-parameter needs ownership metadata")
+            self.assertTrue(descriptor[3]["arguments"][0]["already_cfretained"])
+            namespace[descriptor[0]] = native
+
+        objc.loadBundleFunctions.side_effect = load
+        with patch.dict(sys.modules, {"objc": objc}):
+            self.assertEqual(macos._assertions_by_pid(), {42: [assertion]})
+            self.assertEqual(macos._assertions_by_pid(), {42: [assertion]})
+        self.assertEqual(objc.loadBundleFunctions.call_count, 1)
+        self.assertEqual(native.call_count, 2)
+
+
 if __name__ == "__main__":
     unittest.main()
