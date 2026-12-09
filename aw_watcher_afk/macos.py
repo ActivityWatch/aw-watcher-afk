@@ -27,8 +27,15 @@ def is_screen_locked() -> bool:
 
 def _foreground_pid() -> int:
     from AppKit import NSWorkspace  # transitive dependency of pyobjc-framework-Quartz
+    from Foundation import NSDate, NSRunLoop
 
-    app = NSWorkspace.sharedWorkspace().frontmostApplication()
+    workspace = NSWorkspace.sharedWorkspace()
+    # The CLI sleeps between probes instead of running a Cocoa event loop.
+    # Deliver pending workspace activation notifications before reading focus.
+    NSRunLoop.currentRunLoop().runUntilDate_(NSDate.dateWithTimeIntervalSinceNow_(0.01))
+    app = workspace.frontmostApplication()
+    if app is None:
+        raise OSError("No frontmost application in this macOS session")
     return int(app.processIdentifier())
 
 
