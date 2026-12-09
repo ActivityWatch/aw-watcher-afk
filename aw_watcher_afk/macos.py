@@ -1,9 +1,15 @@
+import os
+import subprocess
+from typing import Dict
+
 from Quartz.CoreGraphics import (
     CGEventSourceSecondsSinceLastEventType,
     CGSessionCopyCurrentDictionary,
     kCGAnyInputEventType,
     kCGEventSourceStateHIDSystemState,
 )
+
+from .media import ProcessInfo, foreground_holds_display_assertion
 
 
 def is_screen_locked() -> bool:
@@ -17,6 +23,58 @@ def is_screen_locked() -> bool:
     if not session:
         return False
     return bool(session.get("CGSSessionScreenIsLocked", False))
+
+
+def _foreground_pid() -> int:
+    from AppKit import NSWorkspace  # transitive dependency of pyobjc-framework-Quartz
+
+    app = NSWorkspace.sharedWorkspace().frontmostApplication()
+    return int(app.processIdentifier())
+
+
+def _assertions_by_pid() -> Dict[int, list]:
+    import objc
+
+    iokit = objc.loadBundle(
+        "IOKit",
+        {},
+        bundle_path=objc.pathForFramework("/System/Library/Frameworks/IOKit.framework"),
+    )
+    namespace: dict = {}
+    objc.loadBundleFunctions(
+        iokit, namespace, [("IOPMCopyAssertionsByProcess", b"i^@")]
+    )
+    result = namespace["IOPMCopyAssertionsByProcess"](None)
+    status, assertions = result if isinstance(result, tuple) else (0, result)
+    if status != 0 or assertions is None:
+        raise OSError(f"IOPMCopyAssertionsByProcess failed: {status}")
+    return {int(pid): list(items) for pid, items in assertions.items()}
+
+
+def _process_table() -> Dict[int, ProcessInfo]:
+    out = subprocess.run(
+        ["ps", "-A", "-o", "pid=,ppid=,comm="],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=True,
+    ).stdout
+    table = {}
+    for line in out.splitlines():
+        pid, ppid, comm = line.split(None, 2)
+        table[int(pid)] = ProcessInfo(int(ppid), os.path.basename(comm.strip()))
+    return table
+
+
+def frontmost_app_keeps_display_awake() -> bool:
+    """True if the frontmost app (or a direct child) holds a display-sleep
+    assertion, i.e. is playing video or on a call.
+
+    Raises on any API failure; the caller falls back to ordinary idle detection.
+    """
+    return foreground_holds_display_assertion(
+        _assertions_by_pid(), _foreground_pid(), _process_table()
+    )
 
 
 def seconds_since_last_input() -> float:

@@ -9,6 +9,7 @@ from aw_client import ActivityWatchClient
 from aw_core.models import Event
 
 from .config import load_config
+from .media import MediaPresence
 
 system = platform.system()
 
@@ -18,6 +19,7 @@ if system == "Windows":
 elif system == "Darwin":
     # noreorder
     from .macos import seconds_since_last_input, is_screen_locked  # fmt: skip
+    from .macos import frontmost_app_keeps_display_awake  # fmt: skip
 elif system == "Linux":
     # noreorder
     from .unix import seconds_since_last_input, is_screen_locked  # fmt: skip
@@ -40,6 +42,9 @@ class Settings:
 
 
 class AFKWatcher:
+    # Set when --detect-media is enabled on a platform that supports it.
+    media: Optional[MediaPresence] = None
+
     def __init__(self, args, testing=False):
         # Read settings from config
         self.settings = Settings(
@@ -52,6 +57,14 @@ class AFKWatcher:
         self.bucketname = "{}_{}".format(
             self.client.client_name, self.client.client_hostname
         )
+
+        if getattr(args, "detect_media", False):
+            if system == "Darwin":
+                self.media = MediaPresence(
+                    frontmost_app_keeps_display_awake, self.settings.timeout
+                )
+            else:
+                logger.warning("--detect-media is only supported on macOS; ignoring")
 
         # Store initial parent PID for orphan detection
         self._initial_ppid = os.getppid()
@@ -82,6 +95,8 @@ class AFKWatcher:
         # of AFK). After an unlock without HID input this is later than
         # last_input, which still predates the lock.
         not_afk_start: Optional[datetime] = None
+        # Last time the frontmost app was observed keeping the display awake.
+        media_last_seen: Optional[datetime] = None
         while True:
             try:
                 if system in ["Darwin", "Linux"] and os.getppid() != self._initial_ppid:
@@ -104,6 +119,22 @@ class AFKWatcher:
                     sleep(self.settings.poll_time)
                     continue
                 locked = is_screen_locked()
+                if self.media is not None:
+                    if locked:
+                        # Lock always wins, and media seen before the lock must
+                        # not backdate presence into the locked interval.
+                        self.media.reset()
+                        media_last_seen = None
+                    elif self.media.active(seconds_since_input):
+                        media_last_seen = now
+                    if media_last_seen is not None:
+                        # Media counts as activity at the moment it was last
+                        # observed, so AFK later starts there rather than being
+                        # backdated over the media interval.
+                        seconds_since_input = min(
+                            seconds_since_input,
+                            (now - media_last_seen).total_seconds(),
+                        )
                 last_input = now - timedelta(seconds=seconds_since_input)
                 # An event starting before the not-afk event it follows cannot
                 # merge into it and is stored separately (see aw-watcher-afk#61).
