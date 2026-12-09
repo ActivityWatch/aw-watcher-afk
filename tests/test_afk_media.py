@@ -117,6 +117,14 @@ class MediaPresenceTests(unittest.TestCase):
         with self.assertLogs("aw_watcher_afk.media", level="ERROR"):
             self.assertIsNone(media.seconds_since_seen(90.0))
 
+    def test_cache_age_stays_below_a_short_timeout(self):
+        media = self.make([True, True], timeout=10)
+        self.assertEqual(media.seconds_since_seen(10.0), 0.0)
+        self.clock += 5
+        # The 15 s cache would report a 10 s old sighting, i.e. a full timeout.
+        self.assertEqual(media.seconds_since_seen(15.0), 0.0)
+        self.assertEqual(self.calls, 2)
+
     def test_short_timeout_probes_before_going_afk(self):
         media = self.make([True], timeout=20)
         # With a 20s timeout a blind 60s interval would never probe.

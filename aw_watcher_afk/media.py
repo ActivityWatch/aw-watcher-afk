@@ -85,7 +85,9 @@ class MediaPresence:
         # A short AFK timeout must still be probed *before* it expires, so the
         # threshold never exceeds the timeout.
         self.probe_after = max(0.0, min(probe_after, timeout / 2))
-        self.cache_seconds = cache_seconds
+        # A cached positive reports the age of its probe, which must stay well
+        # below the timeout or continuous playback would look idle between probes.
+        self.cache_seconds = min(cache_seconds, timeout / 2)
         self._clock = clock
         self._cached: Optional[bool] = None
         self._cached_at = 0.0
