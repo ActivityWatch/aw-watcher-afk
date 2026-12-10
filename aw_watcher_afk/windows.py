@@ -1,7 +1,7 @@
 import ctypes
 import time
 from ctypes import POINTER, Structure, c_ulonglong
-from ctypes.wintypes import BOOL, DWORD, UINT
+from ctypes.wintypes import BOOL, DWORD, HANDLE, LPVOID, UINT
 
 ULONGLONG = c_ulonglong
 
@@ -35,8 +35,45 @@ def _getTickCount64() -> int:
 
 
 def is_screen_locked() -> bool:
-    # TODO: Windows implementation (e.g. WTSQuerySessionInformation)
-    return False
+    """Treat a non-Default input desktop (including secure UAC) as locked."""
+    # use_last_error preserves the failing call's error for ctypes.get_last_error.
+    user32 = ctypes.WinDLL("user32", use_last_error=True)  # type: ignore[attr-defined]
+    user32.OpenInputDesktop.argtypes = [DWORD, BOOL, DWORD]
+    user32.OpenInputDesktop.restype = HANDLE
+    user32.GetUserObjectInformationW.argtypes = [
+        HANDLE,
+        ctypes.c_int,
+        LPVOID,
+        DWORD,
+        POINTER(DWORD),
+    ]
+    user32.GetUserObjectInformationW.restype = BOOL
+    user32.CloseDesktop.argtypes = [HANDLE]
+    user32.CloseDesktop.restype = BOOL
+
+    # DESKTOP_READOBJECTS only; never switch or attach this thread to a desktop.
+    desktop = user32.OpenInputDesktop(0, False, 0x0001)
+    if not desktop:
+        return ctypes.get_last_error() == 5  # type: ignore[attr-defined]  # ERROR_ACCESS_DENIED
+    try:
+        # UOI_NAME reports its required buffer size in bytes, including the NUL.
+        needed = DWORD()
+        user32.GetUserObjectInformationW(desktop, 2, None, 0, ctypes.byref(needed))
+        error = ctypes.get_last_error()  # type: ignore[attr-defined]
+        if error != 122 or not needed.value:  # ERROR_INSUFFICIENT_BUFFER
+            return error == 5
+        name = ctypes.create_unicode_buffer(
+            needed.value // ctypes.sizeof(ctypes.c_wchar)
+        )
+        if not user32.GetUserObjectInformationW(
+            desktop, 2, name, ctypes.sizeof(name), ctypes.byref(needed)
+        ):
+            # Access can change while locking. Other errors leave ordinary idle
+            # detection in charge, rather than crashing the heartbeat loop.
+            return ctypes.get_last_error() == 5  # type: ignore[attr-defined]
+        return bool(name.value) and name.value.casefold() != "default"
+    finally:
+        user32.CloseDesktop(desktop)
 
 
 def seconds_since_last_input() -> float:

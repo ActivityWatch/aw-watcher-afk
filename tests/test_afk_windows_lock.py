@@ -1,0 +1,124 @@
+"""Win32 desktop API doubles; runnable without Windows or a display."""
+
+import ctypes
+import importlib.util
+from pathlib import Path
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+
+spec = importlib.util.spec_from_file_location(
+    "windows_backend", Path(__file__).parents[1] / "aw_watcher_afk" / "windows.py"
+)
+windows = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(windows)
+
+
+class WindowsScreenLockTests(unittest.TestCase):
+    def setUp(self):
+        # A handle above 32 bits also guards against accidental integer narrowing
+        # in the Python control flow; real ABI validation still needs Windows.
+        self.desktop = 0x123456789
+        self.error = 122  # ERROR_INSUFFICIENT_BUFFER on the sizing query
+        self.name = "Default"
+        self.api = SimpleNamespace(
+            OpenInputDesktop=Mock(return_value=self.desktop),
+            GetUserObjectInformationW=Mock(side_effect=self.query_name),
+            CloseDesktop=Mock(return_value=1),
+        )
+        self.loader = self.start_patch(
+            patch.object(ctypes, "WinDLL", return_value=self.api, create=True)
+        )
+        self.start_patch(
+            patch.object(
+                ctypes, "get_last_error", side_effect=lambda: self.error, create=True
+            )
+        )
+
+    def start_patch(self, patcher):
+        result = patcher.start()
+        self.addCleanup(patcher.stop)
+        return result
+
+    def query_name(self, desktop, index, buffer, size, needed):
+        self.assertEqual(desktop, self.desktop)
+        self.assertEqual(index, 2)  # UOI_NAME
+        needed._obj.value = (len(self.name) + 1) * ctypes.sizeof(ctypes.c_wchar)
+        if buffer is None:
+            self.assertEqual(size, 0)
+            return 0
+        self.assertGreaterEqual(size, needed._obj.value)
+        buffer.value = self.name
+        return 1
+
+    def test_default_is_unlocked_and_other_desktops_are_locked(self):
+        for name, locked in [
+            ("Default", False),
+            ("default", False),
+            ("Winlogon", True),
+            ("SecureDesktop", True),
+            ("", False),
+        ]:
+            with self.subTest(name=name):
+                self.name = name
+                self.api.CloseDesktop.reset_mock()
+                self.assertEqual(windows.is_screen_locked(), locked)
+                self.api.OpenInputDesktop.assert_called_with(0, False, 1)
+                self.api.CloseDesktop.assert_called_once_with(self.desktop)
+        self.loader.assert_called_with("user32", use_last_error=True)
+        self.assertIs(self.api.OpenInputDesktop.restype, ctypes.wintypes.HANDLE)
+        self.assertIs(self.api.CloseDesktop.argtypes[0], ctypes.wintypes.HANDLE)
+        self.assertIs(
+            self.api.GetUserObjectInformationW.argtypes[0], ctypes.wintypes.HANDLE
+        )
+
+    def test_access_denied_opening_desktop_means_locked(self):
+        self.api.OpenInputDesktop.return_value = None
+        self.error = 5
+        self.assertTrue(windows.is_screen_locked())
+        self.api.GetUserObjectInformationW.assert_not_called()
+        self.api.CloseDesktop.assert_not_called()
+
+    def test_other_open_failure_falls_back_to_idle_detection(self):
+        self.api.OpenInputDesktop.return_value = None
+        self.error = 6
+        self.assertFalse(windows.is_screen_locked())
+        self.api.CloseDesktop.assert_not_called()
+
+    def test_sizing_failure_closes_desktop(self):
+        self.api.GetUserObjectInformationW.side_effect = None
+        self.api.GetUserObjectInformationW.return_value = 0
+        for error, locked in [(5, True), (6, False)]:
+            with self.subTest(error=error):
+                self.error = error
+                self.api.CloseDesktop.reset_mock()
+                self.assertEqual(windows.is_screen_locked(), locked)
+                self.api.CloseDesktop.assert_called_once_with(self.desktop)
+
+    def test_name_query_failure_closes_desktop(self):
+        def fail_second_query(*args):
+            if args[2] is None:
+                self.error = 122
+                return self.query_name(*args)
+            self.error = query_error
+            return 0
+
+        self.api.GetUserObjectInformationW.side_effect = fail_second_query
+        for query_error, locked in [(5, True), (6, False)]:
+            with self.subTest(error=query_error):
+                self.api.CloseDesktop.reset_mock()
+                self.api.GetUserObjectInformationW.reset_mock()
+                self.assertEqual(windows.is_screen_locked(), locked)
+                self.assertEqual(self.api.GetUserObjectInformationW.call_count, 2)
+                self.api.CloseDesktop.assert_called_once_with(self.desktop)
+
+    def test_desktop_is_closed_even_if_python_query_raises(self):
+        self.api.GetUserObjectInformationW.side_effect = RuntimeError("query failed")
+        with self.assertRaises(RuntimeError):
+            windows.is_screen_locked()
+        self.api.CloseDesktop.assert_called_once_with(self.desktop)
+
+
+if __name__ == "__main__":
+    unittest.main()
