@@ -57,7 +57,7 @@ def _assertions_function():
             (
                 "IOPMCopyAssertionsByProcess",
                 b"io^@",
-                None,
+                "",
                 # Copy returns a +1 CFDictionary through argument 0. Let the
                 # bridge balance that reference when its proxy is released.
                 {"arguments": {0: {"already_cfretained": True}}},

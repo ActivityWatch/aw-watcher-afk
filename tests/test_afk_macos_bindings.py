@@ -61,6 +61,8 @@ class AssertionBindingTests(unittest.TestCase):
             descriptor = functions[0]
             self.assertEqual(descriptor[:2], ("IOPMCopyAssertionsByProcess", b"io^@"))
             self.assertEqual(len(descriptor), 4, "Copy out-parameter needs ownership metadata")
+            # PyObjC's functionInfo() rejects a non-str docstring (TypeError on macOS).
+            self.assertIsInstance(descriptor[2], str)
             self.assertTrue(descriptor[3]["arguments"][0]["already_cfretained"])
             namespace[descriptor[0]] = native
 
