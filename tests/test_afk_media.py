@@ -321,11 +321,44 @@ class MediaLoopTests(unittest.TestCase):
             datetime_class=WakeDatetime,
             media=media,
         )
-        self.assertEqual(probes, [1, 2])
+        self.assertEqual(probes, [1])
         self.assertTrue(calls[-1].args[0])
         # Do not backdate AFK across the preceding watched interval.
         self.assertEqual(calls[-1].kwargs["timestamp"], NOW + MS)
         self.assertEqual(calls[-1].kwargs["duration"], 28805.0)
+
+    def test_playback_after_wake_does_not_erase_sleep(self):
+        class WakeDatetime(SteppingDatetime):
+            @classmethod
+            def now(cls, tz=None):
+                now = SteppingDatetime.now(tz)
+                if SteppingDatetime.calls > 1:
+                    now += timedelta(hours=8)
+                return now
+
+        probes = []
+
+        def probe():
+            probes.append(SteppingDatetime.calls)
+            return True
+
+        media = MediaPresence(
+            probe, TIMEOUT, clock=lambda: POLL_TIME * (SteppingDatetime.calls - 1)
+        )
+        calls = self.run_loop(
+            [(300.0, False, True), (29105.0, False, True), (29110.0, False, True)],
+            datetime_class=WakeDatetime,
+            media=media,
+        )
+        afk_calls = [c for c in calls if c.args[0]]
+        self.assertTrue(afk_calls)
+        self.assertEqual(afk_calls[0].kwargs["timestamp"], NOW + MS)
+        self.assertEqual(afk_calls[0].kwargs["duration"], 28805.0)
+        self.assertFalse(calls[-1].args[0])
+        self.assertEqual(
+            calls[-1].kwargs["timestamp"], NOW + timedelta(seconds=28810) + MS
+        )
+        self.assertEqual(probes, [1, 3])
 
     def test_media_seen_before_lock_is_forgotten(self):
         samples = [(100.0, False, True), (110.0, True, True), (115.0, False, False)]

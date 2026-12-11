@@ -124,9 +124,10 @@ class AFKWatcher:
                 locked = is_screen_locked()
                 if self.media is not None:
                     media_tick = monotonic()
+                    resumed_after_gap = False
                     if media_previous_wall is not None and media_previous_tick is not None:
                         # macOS monotonic time stops during sleep. Age retained
-                        # observations by the missing time and force a fresh probe.
+                        # observations by the missing time and invalidate the cache.
                         # Large forward wall-clock corrections use the same safe
                         # fallback; rollback never makes an observation younger.
                         missing = (now - media_previous_wall).total_seconds() - (
@@ -134,10 +135,14 @@ class AFKWatcher:
                         )
                         if missing > self.settings.poll_time:
                             media_sleep_seconds += missing
+                            resumed_after_gap = True
                             self.media.reset()
                     media_previous_wall, media_previous_tick = now, media_tick
                     media_now = media_tick + media_sleep_seconds
-                    if not locked:
+                    # Process pre-sleep inactivity before accepting wake-time
+                    # media: an assertion that survives sleep must not erase the
+                    # gap. The next poll can resume presence from a fresh probe.
+                    if not locked and not resumed_after_gap:
                         seen_ago = self.media.seconds_since_seen(seconds_since_input)
                         if seen_ago is not None:
                             observed = media_now - seen_ago
