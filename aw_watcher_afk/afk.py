@@ -97,6 +97,9 @@ class AFKWatcher:
         not_afk_start: Optional[datetime] = None
         # Last time the frontmost app was observed keeping the display awake.
         media_last_seen: Optional[float] = None
+        media_previous_wall: Optional[datetime] = None
+        media_previous_tick: Optional[float] = None
+        media_sleep_seconds = 0.0
         while True:
             try:
                 if system in ["Darwin", "Linux"] and os.getppid() != self._initial_ppid:
@@ -120,7 +123,20 @@ class AFKWatcher:
                     continue
                 locked = is_screen_locked()
                 if self.media is not None:
-                    media_now = monotonic()
+                    media_tick = monotonic()
+                    if media_previous_wall is not None and media_previous_tick is not None:
+                        # macOS monotonic time stops during sleep. Age retained
+                        # observations by the missing time and force a fresh probe.
+                        # Large forward wall-clock corrections use the same safe
+                        # fallback; rollback never makes an observation younger.
+                        missing = (now - media_previous_wall).total_seconds() - (
+                            media_tick - media_previous_tick
+                        )
+                        if missing > self.settings.poll_time:
+                            media_sleep_seconds += missing
+                            self.media.reset()
+                    media_previous_wall, media_previous_tick = now, media_tick
+                    media_now = media_tick + media_sleep_seconds
                     if not locked:
                         seen_ago = self.media.seconds_since_seen(seconds_since_input)
                         if seen_ago is not None:

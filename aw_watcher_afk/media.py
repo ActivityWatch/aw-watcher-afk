@@ -91,6 +91,7 @@ class MediaPresence:
         self._clock = clock
         self._cached: Optional[bool] = None
         self._cached_at = 0.0
+        self._probe_failed = False
 
     def reset(self) -> None:
         """Forget any cached result (e.g. when the screen locks)."""
@@ -108,8 +109,15 @@ class MediaPresence:
         if self._cached is None or now - self._cached_at >= self.cache_seconds:
             try:
                 result = bool(self._probe())
+                self._probe_failed = False
             except Exception:
-                logger.exception("media probe failed; using ordinary idle detection")
+                if not self._probe_failed:
+                    logger.exception("media probe failed; using ordinary idle detection")
+                else:
+                    logger.debug(
+                        "media probe still failing; using ordinary idle detection"
+                    )
+                self._probe_failed = True
                 result = False
             self._cached, self._cached_at = result, now
         return now - self._cached_at if self._cached else None

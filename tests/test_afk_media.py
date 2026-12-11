@@ -117,6 +117,20 @@ class MediaPresenceTests(unittest.TestCase):
         with self.assertLogs("aw_watcher_afk.media", level="ERROR"):
             self.assertIsNone(media.seconds_since_seen(90.0))
 
+    def test_repeated_probe_failures_log_one_traceback_until_recovery(self):
+        media = self.make([OSError("boom"), OSError("boom"), False, OSError("again")])
+        with self.assertLogs("aw_watcher_afk.media", level="DEBUG") as logs:
+            self.assertIsNone(media.seconds_since_seen(90.0))
+            self.clock += 15
+            media.reset()  # Locking must not restart a persistent error's log flood.
+            self.assertIsNone(media.seconds_since_seen(105.0))
+            self.clock += 15
+            self.assertIsNone(media.seconds_since_seen(120.0))
+            self.clock += 15
+            self.assertIsNone(media.seconds_since_seen(135.0))
+        self.assertEqual([r.levelname for r in logs.records], ["ERROR", "DEBUG", "ERROR"])
+        self.assertEqual(sum(r.exc_info is not None for r in logs.records), 2)
+
     def test_cache_age_stays_below_a_short_timeout(self):
         media = self.make([True, True], timeout=10)
         self.assertEqual(media.seconds_since_seen(10.0), 0.0)
@@ -158,13 +172,15 @@ class ScriptedMedia:
 
 
 class MediaLoopTests(unittest.TestCase):
-    def run_loop(self, samples, datetime_class=SteppingDatetime):
+    def run_loop(self, samples, datetime_class=SteppingDatetime, media=None):
         """samples: (seconds_since_input, locked, media_active) per poll."""
         SteppingDatetime.calls = 0
         watcher = object.__new__(AFKWatcher)
         watcher.settings = SimpleNamespace(timeout=TIMEOUT, poll_time=POLL_TIME)
         watcher._initial_ppid = os.getppid()
-        watcher.media = ScriptedMedia(s[2] for s in samples if not s[1])
+        watcher.media = (
+            ScriptedMedia(s[2] for s in samples if not s[1]) if media is None else media
+        )
         idle = [s[0] for s in samples] + [KeyboardInterrupt()]
         locked = [s[1] for s in samples]
         with ExitStack() as stack:
@@ -279,6 +295,37 @@ class MediaLoopTests(unittest.TestCase):
         calls = self.run_loop(samples, datetime_class=RolledBackDatetime)
         self.assertTrue(any(c.args[0] for c in calls))
         self.assertTrue(calls[-1].args[0])
+
+    def test_sleep_invalidates_positive_cache_and_ages_last_observation(self):
+        class WakeDatetime(SteppingDatetime):
+            @classmethod
+            def now(cls, tz=None):
+                now = SteppingDatetime.now(tz)
+                if SteppingDatetime.calls > 1:
+                    now += timedelta(hours=8)
+                return now
+
+        results = iter([True, False])
+        probes = []
+
+        def probe():
+            probes.append(SteppingDatetime.calls)
+            return next(results)
+
+        # Like macOS mach_absolute_time, this clock does not advance in sleep.
+        media = MediaPresence(
+            probe, TIMEOUT, clock=lambda: POLL_TIME * (SteppingDatetime.calls - 1)
+        )
+        calls = self.run_loop(
+            [(300.0, False, True), (29105.0, False, False)],
+            datetime_class=WakeDatetime,
+            media=media,
+        )
+        self.assertEqual(probes, [1, 2])
+        self.assertTrue(calls[-1].args[0])
+        # Do not backdate AFK across the preceding watched interval.
+        self.assertEqual(calls[-1].kwargs["timestamp"], NOW + MS)
+        self.assertEqual(calls[-1].kwargs["duration"], 28805.0)
 
     def test_media_seen_before_lock_is_forgotten(self):
         samples = [(100.0, False, True), (110.0, True, True), (115.0, False, False)]
