@@ -55,6 +55,11 @@ class HolderTests(unittest.TestCase):
     def test_unrelated_background_process(self):
         self.assertFalse(self.holds({200: [ASSERT_ON]}))
 
+    def test_iokit_level_on_is_enabled(self):
+        # kIOPMAssertionLevelOn == 255 in the real IOPMCopyAssertionsByProcess
+        on = dict(ASSERT_ON, AssertLevel=255)
+        self.assertTrue(self.holds({100: [on]}))
+
     def test_disabled_assertion(self):
         off = dict(ASSERT_ON, AssertLevel=0)
         self.assertFalse(self.holds({100: [off]}))

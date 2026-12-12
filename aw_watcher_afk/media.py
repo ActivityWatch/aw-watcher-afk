@@ -34,9 +34,11 @@ class ProcessInfo:
 
 
 def _is_enabled_display_assertion(assertion: Mapping) -> bool:
+    # IOKit's kIOPMAssertionLevelOn is 255 (Off is 0), so any non-zero level
+    # means the assertion is held; do not compare against a single value.
     return (
         assertion.get("AssertType") in DISPLAY_ASSERTION_TYPES
-        and assertion.get("AssertLevel", 0) == 1
+        and assertion.get("AssertLevel", 0) > 0
     )
 
 
