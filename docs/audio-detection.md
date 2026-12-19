@@ -31,8 +31,11 @@ so a locked session stays AFK even while the mic is in use.
 ## Per-OS APIs
 
 - **Linux** (this prototype): PulseAudio/PipeWire via
-  `pactl list short source-outputs` (recording streams) and
-  `pactl list short sink-inputs` (playback streams). Their numeric device
+  `pactl list source-outputs` (recording streams) and
+  `pactl list sink-inputs` (playback streams), with `LC_ALL=C` so field names
+  and yes/no values are stable. Only `Corked: no` streams count; paused streams
+  (`Corked: yes`) do not. Missing or unrecognized state is unknown, not active.
+  Their numeric device
   indices are resolved through `pactl list short sources` / `sinks`; missing
   device metadata is unknown (including devices disappearing between queries),
   not evidence of microphone activity. Monitor sources/sinks
@@ -95,8 +98,15 @@ Equivalent flags: `--detect-mic`, `--detect-audio-playback`.
 
 ## Known limitations
 
-- A *corked* (paused) recording stream still counts as "in use"; distinguishing
-  it needs `pactl list source-outputs` (verbose) and is left as a follow-up.
+- Non-monitor virtual microphones (echo-cancel, RNNoise, EasyEffects) are not
+  excluded: an uncorked client recording from one can be a legitimate call.
+  Persistent uncorked background capture still counts, even when nobody is
+  present. The detector does not trace a virtual source's upstream devices or
+  infer user intent from its name.
+- Stream and device metadata are separate queries, not an atomic snapshot.
+  A source index disappearing during hotplug/profile changes is unknown and
+  uses the bounded failure grace above. Verbose stream output adds cork state,
+  but does not itself eliminate this race or provide a physical source name.
 - An app holding the mic open in the background (e.g. a voice assistant) will
   keep the user marked present. This is the same trade-off #41 accepts for the
   "mic = strong signal" direction, and why the feature is opt-in.

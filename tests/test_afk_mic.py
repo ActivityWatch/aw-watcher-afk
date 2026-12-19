@@ -52,7 +52,78 @@ class ParserTests(unittest.TestCase):
         self.assertIsNone(_has_non_monitor_stream(MONITOR_STREAM, ""))
 
 
+# Relevant fields from LC_ALL=C pactl list source-outputs / sink-inputs.
+ACTIVE_MIC = "Source Output #5\n\tSource: 4\n\tCorked: no\n"
+CORKED_MIC = "Source Output #5\n\tSource: 4\n\tCorked: yes\n"
+ACTIVE_MONITOR = "Source Output #3\n\tSource: 8\n\tCorked: no\n"
+ACTIVE_PLAYBACK = "Sink Input #9\n\tSink: 4\n\tCorked: no\n"
+
+
 class DetectorTests(unittest.TestCase):
+    def test_corked_stream_is_not_microphone_activity(self):
+        detector = AudioActivityDetector(pactl="/usr/bin/pactl")
+        with patch(
+            "aw_watcher_afk.audio.subprocess.run",
+            side_effect=lambda argv, **kwargs: SimpleNamespace(
+                returncode=0,
+                stdout=(
+                    DEVICES
+                    if argv[-1] == "sources"
+                    else MIC_STREAM
+                    if "short" in argv
+                    else CORKED_MIC
+                ),
+            ),
+        ) as run:
+            self.assertIs(detector.is_microphone_in_use(), False)
+        self.assertEqual(
+            run.call_args.args[0], ["/usr/bin/pactl", "list", "source-outputs"]
+        )
+        self.assertEqual(run.call_args.kwargs["env"]["LC_ALL"], "C")
+
+    def test_corked_playback_is_not_playing(self):
+        detector = AudioActivityDetector(pactl="/usr/bin/pactl")
+        with patch(
+            "aw_watcher_afk.audio._run_pactl",
+            return_value=ACTIVE_PLAYBACK.replace("Corked: no", "Corked: yes"),
+        ) as run:
+            self.assertIs(detector.is_audio_playing(), False)
+        self.assertEqual(run.call_count, 1)
+
+    def test_mixed_corked_and_active_streams(self):
+        detector = AudioActivityDetector(pactl="/usr/bin/pactl")
+        with patch(
+            "aw_watcher_afk.audio._run_pactl",
+            side_effect=[CORKED_MIC + ACTIVE_MONITOR, DEVICES],
+        ):
+            self.assertIs(detector.is_microphone_in_use(), False)
+        with patch(
+            "aw_watcher_afk.audio._run_pactl",
+            side_effect=[CORKED_MIC + ACTIVE_MIC, DEVICES],
+        ):
+            self.assertIs(detector.is_microphone_in_use(), True)
+
+    def test_missing_or_unrecognized_cork_state_is_unknown(self):
+        detector = AudioActivityDetector(pactl="/usr/bin/pactl")
+        for output in (
+            "garbage",
+            "Source Output #5\n\tSource: 4\n",
+            ACTIVE_MIC.replace("no", "maybe"),
+        ):
+            with (
+                self.subTest(output=output),
+                patch("aw_watcher_afk.audio._run_pactl", side_effect=[output, DEVICES]),
+            ):
+                self.assertIsNone(detector.is_microphone_in_use())
+
+    def test_active_virtual_microphone_is_not_blanket_excluded(self):
+        detector = AudioActivityDetector(pactl="/usr/bin/pactl")
+        with patch(
+            "aw_watcher_afk.audio._run_pactl",
+            side_effect=[ACTIVE_MIC, "4\techo_cancel_source\tmodule-echo-cancel.c\n"],
+        ):
+            self.assertIs(detector.is_microphone_in_use(), True)
+
     def test_unavailable_without_pactl(self):
         with patch("aw_watcher_afk.audio._pactl_path", return_value=None):
             detector = AudioActivityDetector(pactl=None)
@@ -62,31 +133,39 @@ class DetectorTests(unittest.TestCase):
 
     def test_microphone_in_use(self):
         detector = AudioActivityDetector(pactl="/usr/bin/pactl")
-        with patch("aw_watcher_afk.audio._run_pactl", side_effect=[MIC_STREAM, DEVICES]) as run:
+        with patch(
+            "aw_watcher_afk.audio._run_pactl", side_effect=[ACTIVE_MIC, DEVICES]
+        ) as run:
             self.assertIs(detector.is_microphone_in_use(), True)
-        self.assertEqual([c.args[1] for c in run.call_args_list], ["source-outputs", "sources"])
+        self.assertEqual(
+            [c.args[1] for c in run.call_args_list], ["source-outputs", "sources"]
+        )
 
     def test_microphone_monitor_only_is_not_in_use(self):
         detector = AudioActivityDetector(pactl="/usr/bin/pactl")
-        with patch("aw_watcher_afk.audio._run_pactl", side_effect=[MONITOR_STREAM, DEVICES]):
+        with patch(
+            "aw_watcher_afk.audio._run_pactl", side_effect=[ACTIVE_MONITOR, DEVICES]
+        ):
             self.assertIs(detector.is_microphone_in_use(), False)
 
     def test_audio_playing(self):
         detector = AudioActivityDetector(pactl="/usr/bin/pactl")
         with patch(
-            "aw_watcher_afk.audio._run_pactl", side_effect=[PLAYBACK_STREAM, DEVICES]
+            "aw_watcher_afk.audio._run_pactl", side_effect=[ACTIVE_PLAYBACK, DEVICES]
         ) as run:
             self.assertIs(detector.is_audio_playing(), True)
-        self.assertEqual([c.args[1] for c in run.call_args_list], ["sink-inputs", "sinks"])
+        self.assertEqual(
+            [c.args[1] for c in run.call_args_list], ["sink-inputs", "sinks"]
+        )
 
     def test_device_query_failure_is_unknown(self):
         detector = AudioActivityDetector(pactl="/usr/bin/pactl")
-        with patch("aw_watcher_afk.audio._run_pactl", side_effect=[MIC_STREAM, None]):
+        with patch("aw_watcher_afk.audio._run_pactl", side_effect=[ACTIVE_MIC, None]):
             self.assertIsNone(detector.is_microphone_in_use())
 
     def test_missing_device_is_unknown(self):
         detector = AudioActivityDetector(pactl="/usr/bin/pactl")
-        with patch("aw_watcher_afk.audio._run_pactl", side_effect=[MIC_STREAM, ""]):
+        with patch("aw_watcher_afk.audio._run_pactl", side_effect=[ACTIVE_MIC, ""]):
             self.assertIsNone(detector.is_microphone_in_use())
 
     def test_no_streams_needs_no_device_query(self):
@@ -128,7 +207,12 @@ class MicLoopTests(unittest.TestCase):
         return watcher
 
     def run_loop(
-        self, samples, detect_mic=True, detect_audio_playback=False, suspends=None
+        self,
+        samples,
+        detect_mic=True,
+        detect_audio_playback=False,
+        suspends=None,
+        mic_reader=None,
     ):
         """Drive heartbeat_loop over (seconds_since_input, locked, mic, playing).
 
@@ -152,7 +236,10 @@ class MicLoopTests(unittest.TestCase):
                 patch("aw_watcher_afk.afk.is_screen_locked", side_effect=locked)
             )
             stack.enter_context(
-                patch("aw_watcher_afk.afk.is_microphone_in_use", side_effect=mic)
+                patch(
+                    "aw_watcher_afk.afk.is_microphone_in_use",
+                    side_effect=mic_reader or mic,
+                )
             )
             stack.enter_context(
                 patch("aw_watcher_afk.afk.is_audio_playing", side_effect=playing)
@@ -161,6 +248,29 @@ class MicLoopTests(unittest.TestCase):
             ping = stack.enter_context(patch.object(watcher, "ping"))
             watcher.heartbeat_loop()
         return ping.call_args_list
+
+    def test_corking_open_stream_ends_mic_presence_without_failure_grace(self):
+        detector = AudioActivityDetector(pactl="/usr/bin/pactl")
+        polls = iter([ACTIVE_MIC, CORKED_MIC])
+
+        def pactl_result(argv, **kwargs):
+            if argv[-1] == "sources":
+                output = DEVICES
+            else:
+                output = next(polls)
+                if "short" in argv:
+                    output = MIC_STREAM  # Short output cannot expose the cork.
+            return SimpleNamespace(returncode=0, stdout=output)
+
+        with patch("aw_watcher_afk.audio.subprocess.run", side_effect=pactl_result):
+            calls = self.run_loop(
+                [(400.0, False, None, False), (405.0, False, None, False)],
+                mic_reader=detector.is_microphone_in_use,
+            )
+        self.assertEqual([c.args[0] for c in calls], [False, False, True])
+        self.assertEqual(
+            calls[-1].kwargs["timestamp"], NOW + timedelta(seconds=5, milliseconds=1)
+        )
 
     def test_mic_prevents_afk_after_idle_timeout(self):
         # Active call: no input for a long time, but the mic keeps us present.

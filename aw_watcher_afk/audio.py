@@ -17,6 +17,7 @@ Every ``is_*`` method returns ``None`` when the query cannot be performed
 """
 
 import logging
+import os
 import platform
 import shutil
 import subprocess
@@ -72,10 +73,45 @@ def _has_non_monitor_stream(output: str, devices: str = "") -> Optional[bool]:
     return False
 
 
+def _active_stream_targets(output: str, devices: str, kind: str) -> Optional[bool]:
+    """Filter verbose stream rows by Corked before resolving device indices.
+
+    pactl's short format has no cork state. Missing/unrecognized metadata is
+    unknown, never positive activity evidence. Device lookup remains a separate
+    query; an index disappearing between queries is likewise unknown.
+    """
+    header = "Source Output #" if kind == "source-outputs" else "Sink Input #"
+    device_field = "Source:" if kind == "source-outputs" else "Sink:"
+    targets = []
+    unknown = False
+    for block in output.split(header):
+        if not block.strip():
+            continue
+        device = None
+        corked = None
+        for line in block.splitlines():
+            line = line.strip()
+            if line.startswith(device_field):
+                device = line.split(":", 1)[1].strip()
+            elif line.startswith("Corked:"):
+                corked = line.split(":", 1)[1].strip()
+        if corked == "yes":
+            continue
+        if corked != "no" or not device or not device.isdecimal():
+            unknown = True
+            continue
+        targets.append("0\t" + device)
+    active = _has_non_monitor_stream("\n".join(targets), devices)
+    if active is True:
+        return True
+    return None if unknown or active is None else False
+
+
 def _run_pactl(pactl: str, kind: str) -> Optional[str]:
     try:
         result = subprocess.run(
-            [pactl, "list", "short", kind],
+            [pactl, "list", *(["short"] if kind in ("sources", "sinks") else []), kind],
+            env={**os.environ, "LC_ALL": "C"},
             capture_output=True,
             text=True,
             timeout=_QUERY_TIMEOUT,
@@ -115,10 +151,13 @@ class AudioActivityDetector:
             return None
         if not output.strip():
             return False
+        # Corked-only snapshots are a confirmed stop, even without device data.
+        if _active_stream_targets(output, "", "source-outputs") is False:
+            return False
         sources = self._query("sources")
         if sources is None:
             return None
-        return _has_non_monitor_stream(output, sources)
+        return _active_stream_targets(output, sources, "source-outputs")
 
     def is_audio_playing(self) -> Optional[bool]:
         """True while a non-monitor sink has an active playback stream."""
@@ -127,10 +166,12 @@ class AudioActivityDetector:
             return None
         if not output.strip():
             return False
+        if _active_stream_targets(output, "", "sink-inputs") is False:
+            return False
         sinks = self._query("sinks")
         if sinks is None:
             return None
-        return _has_non_monitor_stream(output, sinks)
+        return _active_stream_targets(output, sinks, "sink-inputs")
 
 
 _detector = AudioActivityDetector()
