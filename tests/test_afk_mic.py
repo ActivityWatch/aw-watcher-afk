@@ -1,7 +1,11 @@
 import os
+import subprocess
+import sys
+import tempfile
 import unittest
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -60,6 +64,43 @@ ACTIVE_PLAYBACK = "Sink Input #9\n\tSink: 4\n\tCorked: no\n"
 
 
 class DetectorTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "linux", "pactl executable fixture is Linux-only")
+    def test_non_ascii_pactl_metadata_under_ascii_parent_locale(self):
+        # Use real subprocess decoding, not a mocked subprocess.run result.
+        with tempfile.TemporaryDirectory() as directory:
+            pactl = Path(directory) / "pactl"
+            pactl.write_text(
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                "kind = sys.argv[-1]\n"
+                "if kind in ('sources', 'sinks'):\n"
+                f"    output = {DEVICES.encode('utf-8')!r}\n"
+                "else:\n"
+                f"    output = ({ACTIVE_MIC.encode('utf-8')!r}\n"
+                f"              if kind == 'source-outputs' else {ACTIVE_PLAYBACK.encode('utf-8')!r})\n"
+                "    output += b'\\tProperties:\\n\\t\\tmedia.name = \\\"Caf\\xc3\\xa9\\xff\\\"\\n'\n"
+                "sys.stdout.buffer.write(output)\n"
+                "sys.stderr.buffer.write(b'diagnostic: \\xff\\n')\n"
+            )
+            pactl.chmod(0o700)
+            # Disable Python's automatic UTF-8 mode and locale coercion in the
+            # detector process itself, not just in the pactl child environment.
+            result = subprocess.run(
+                [
+                    sys.executable, "-X", "utf8=0", "-c",
+                    "import locale; "
+                    "from aw_watcher_afk.audio import AudioActivityDetector; "
+                    "assert locale.getpreferredencoding(False) in ('ANSI_X3.4-1968', 'US-ASCII', 'ascii'); "
+                    f"detector = AudioActivityDetector(pactl={str(pactl)!r}); "
+                    "assert detector.is_microphone_in_use() is True; "
+                    "assert detector.is_audio_playing() is True",
+                ],
+                env={**os.environ, "LC_ALL": "C", "PYTHONCOERCECLOCALE": "0"},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_corked_stream_is_not_microphone_activity(self):
         detector = AudioActivityDetector(pactl="/usr/bin/pactl")
         with patch(

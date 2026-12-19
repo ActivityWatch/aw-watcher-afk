@@ -114,6 +114,10 @@ def _run_pactl(pactl: str, kind: str) -> Optional[str]:
             env={**os.environ, "LC_ALL": "C"},
             capture_output=True,
             text=True,
+            # Client metadata need not match the watcher's locale. Only ASCII
+            # state fields matter; tolerate undecodable property/diagnostic bytes.
+            encoding="utf-8",
+            errors="replace",
             timeout=_QUERY_TIMEOUT,
             check=False,
         )
