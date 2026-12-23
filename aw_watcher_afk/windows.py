@@ -2,12 +2,16 @@ import ctypes
 import time
 from ctypes import POINTER, Structure, c_ulonglong
 from ctypes.wintypes import BOOL, DWORD, UINT
+from typing import Optional
 
 ULONGLONG = c_ulonglong
 
 # How far dwTime may lead the sampled tick and still count as fresh input.
 # The observed lead is one ~15.6 ms timer tick; a minute leaves ample margin.
 _MAX_INPUT_AHEAD_MS = 60_000
+
+# Tick of the most recent input seen so far, on the GetTickCount64 scale.
+_latest_input_tick: Optional[int] = None
 
 
 class LastInputInfo(Structure):
@@ -40,6 +44,8 @@ def is_screen_locked() -> bool:
 
 
 def seconds_since_last_input() -> float:
+    global _latest_input_tick
+
     # Read the last-input tick before the current tick, so input arriving
     # between the two reads can't put dwTime ahead of the sampled tick.
     last_input_tick = _getLastInputTick()  # 32-bit DWORD from GetLastInputInfo
@@ -56,9 +62,18 @@ def seconds_since_last_input() -> float:
     # real. dwTime is 32 bits, so idle times within the margin of 2^32 ms are
     # indistinguishable from input ahead of the tick anyway.
     if 0x100000000 - diff_ms <= _MAX_INPUT_AHEAD_MS:
-        return 0.0
+        diff_ms = 0
 
-    return diff_ms / 1000
+    # dwTime can also go back: it "is not guaranteed to be incremental", for one
+    # because programs that send input (SendInput) may supply their own time.
+    # Input we have already seen did happen, so never report a longer idle time
+    # than that allows. Otherwise a single such sample would turn the whole
+    # not-afk period before it into AFK (see aw-watcher-afk#61).
+    last_input_tick_64 = tick_count - diff_ms
+    if _latest_input_tick is None or last_input_tick_64 > _latest_input_tick:
+        _latest_input_tick = last_input_tick_64
+
+    return (tick_count - _latest_input_tick) / 1000
 
 
 if __name__ == "__main__":
