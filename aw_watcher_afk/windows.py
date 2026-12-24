@@ -1,4 +1,5 @@
 import ctypes
+import logging
 import time
 from ctypes import POINTER, Structure, c_ulonglong
 from ctypes.wintypes import BOOL, DWORD, HANDLE, LPVOID, UINT
@@ -8,6 +9,11 @@ ULONGLONG = c_ulonglong
 # How far dwTime may lead the sampled tick and still count as fresh input.
 # The observed lead is one ~15.6 ms timer tick; a minute leaves ample margin.
 _MAX_INPUT_AHEAD_MS = 60_000
+
+logger = logging.getLogger(__name__)
+
+# Set after the first failed lock check, so a lasting failure logs only once.
+_lock_check_failed = False
 
 
 class LastInputInfo(Structure):
@@ -35,7 +41,22 @@ def _getTickCount64() -> int:
 
 
 def is_screen_locked() -> bool:
-    """Treat a non-Default input desktop (including secure UAC) as locked."""
+    """Treat a non-Default input desktop (including secure UAC) as locked.
+
+    Any error answers 'not locked', so ordinary idle detection stays in charge:
+    afk.py does not catch errors from this call, and one would end the watcher.
+    """
+    global _lock_check_failed
+    try:
+        return _input_desktop_is_locked()
+    except Exception:
+        if not _lock_check_failed:
+            _lock_check_failed = True
+            logger.exception("Screen lock check failed; treating screen as unlocked")
+        return False
+
+
+def _input_desktop_is_locked() -> bool:
     # use_last_error preserves the failing call's error for ctypes.get_last_error.
     user32 = ctypes.WinDLL("user32", use_last_error=True)  # type: ignore[attr-defined]
     user32.OpenInputDesktop.argtypes = [DWORD, BOOL, DWORD]

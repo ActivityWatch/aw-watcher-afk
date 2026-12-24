@@ -116,8 +116,22 @@ class WindowsScreenLockTests(unittest.TestCase):
     def test_desktop_is_closed_even_if_python_query_raises(self):
         self.api.GetUserObjectInformationW.side_effect = RuntimeError("query failed")
         with self.assertRaises(RuntimeError):
-            windows.is_screen_locked()
+            windows._input_desktop_is_locked()
         self.api.CloseDesktop.assert_called_once_with(self.desktop)
+
+    def test_any_error_means_unlocked_and_is_logged_once(self):
+        self.start_patch(patch.object(windows, "_lock_check_failed", False))
+        self.api.OpenInputDesktop.side_effect = AttributeError("no such API")
+        with self.assertLogs(windows.logger, "ERROR") as logs:
+            self.assertFalse(windows.is_screen_locked())
+            self.assertFalse(windows.is_screen_locked())
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn("lock check failed", logs.records[0].getMessage())
+
+    def test_loading_user32_failing_means_unlocked(self):
+        self.start_patch(patch.object(windows, "_lock_check_failed", True))
+        self.loader.side_effect = OSError("no user32")
+        self.assertFalse(windows.is_screen_locked())
 
 
 if __name__ == "__main__":
