@@ -193,7 +193,19 @@ class UnixScreenLockThrottleTests(unittest.TestCase):
             for now in [0.0, 5.0, 29.9, 30.0, 35.0, 60.0]:
                 with patch("aw_watcher_afk.unix.monotonic", return_value=now):
                     results.append(unix.is_screen_locked())
-        self.assertEqual(results, [False, False, False, True, True, False])
+        self.assertEqual(results, [False, False, False, True, False, False])
+        self.assertEqual(run.call_count, 3)
+
+    def test_unlock_is_seen_on_the_next_poll(self):
+        # afk.py polls every poll_time (5s); a cached "locked" must not keep
+        # the user AFK for the rest of the 30s window after they unlock.
+        answers = [completed("yes\n"), completed("yes\n"), completed("no\n")]
+        results = []
+        with patch("aw_watcher_afk.unix.subprocess.run", side_effect=answers) as run:
+            for now in [0.0, 5.0, 10.0, 15.0]:
+                with patch("aw_watcher_afk.unix.monotonic", return_value=now):
+                    results.append(unix.is_screen_locked())
+        self.assertEqual(results, [True, True, False, False])
         self.assertEqual(run.call_count, 3)
 
 

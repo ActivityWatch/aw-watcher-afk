@@ -128,13 +128,15 @@ _failing_since: Optional[float] = None
 # lock that can no longer be re-confirmed can't pin the watcher AFK forever
 # after the user has unlocked and resumed activity.
 _LOCK_STATE_TRUST_SECONDS = 300.0
-# loginctl is a separate process, so ask at most this often and answer from the
-# last query in between. A lock is then noticed up to this late; until then the
-# ordinary idle timeout applies as before.
+# loginctl is a separate process, so while the screen is unlocked ask at most
+# this often and answer from the last query in between. A lock is then noticed
+# up to this late; until then the ordinary idle timeout applies as before. A
+# locked answer is never reused, so an unlock is noticed on the next poll
+# instead of holding the user AFK while they are typing.
 _QUERY_INTERVAL_SECONDS = 30.0
 # When loginctl was last started (time.monotonic()), or None before the first.
 _last_query_at: Optional[float] = None
-# What the last query answered, returned until the next one is due.
+# What the last query answered; returned until the next one is due while unlocked.
 _last_answer = False
 
 
@@ -183,13 +185,18 @@ def _after_failed_query() -> bool:
 def is_screen_locked() -> bool:
     """Return True if the logind session reports the screen as locked.
 
-    Queried at most every ``_QUERY_INTERVAL_SECONDS``; calls in between return
-    the last answer.
+    While unlocked, queried at most every ``_QUERY_INTERVAL_SECONDS``; calls in
+    between return the last answer. While locked, every call queries, so an
+    unlock is seen at once.
     """
     global _last_query_at, _last_answer
 
     now = monotonic()
-    if _last_query_at is not None and now - _last_query_at < _QUERY_INTERVAL_SECONDS:
+    if (
+        not _last_answer
+        and _last_query_at is not None
+        and now - _last_query_at < _QUERY_INTERVAL_SECONDS
+    ):
         return _last_answer
     _last_query_at = now
     _last_answer = _query_screen_locked()
