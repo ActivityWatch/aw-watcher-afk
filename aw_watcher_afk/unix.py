@@ -103,8 +103,11 @@ class LastInputUnix:
             replaced.append(self.keyboardListener)
         if rescan_gamepad:
             replaced.append(self.gamepadListener)
+        # Only a listener that is still running needs stop(), as on master; a
+        # dead one is just replaced.
         for listener in replaced:
-            listener.stop()
+            if listener.is_alive():
+                listener.stop()
         # A replaced listener may still hold input recorded before it stopped
         # (e.g. a button pressed just before the controller disconnected, or on
         # a second controller whose reader was still running). stop() leaves

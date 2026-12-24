@@ -90,6 +90,39 @@ def test_unix_reinitializes_dead_listeners(MockGamepad, MockMouse, MockKeyboard)
     assert MockGamepad.call_count == 2
 
 
+@patch("aw_watcher_afk.unix.KeyboardListener")
+@patch("aw_watcher_afk.unix.MouseListener")
+@patch("aw_watcher_afk.unix.GamepadListener")
+def test_unix_does_not_stop_dead_listeners(MockGamepad, MockMouse, MockKeyboard):
+    """A dead listener is replaced without calling its stop()."""
+    from aw_watcher_afk.unix import LastInputUnix
+
+    old_kb, new_kb = MagicMock(), MagicMock()
+    MockKeyboard.side_effect = [old_kb, new_kb]
+    mouse = MockMouse.return_value
+    gamepad = MockGamepad.return_value
+    for listener in (old_kb, new_kb, mouse):
+        listener.is_alive.return_value = True
+        listener.has_new_event.return_value = False
+    gamepad.is_alive.return_value = False
+    gamepad.needs_restart.return_value = False
+    gamepad.has_new_event.return_value = False
+
+    unix = LastInputUnix()
+    unix.seconds_since_last_input()
+
+    old_kb.is_alive.return_value = False
+    old_kb.stop.side_effect = RuntimeError("X connection is gone")
+
+    unix.seconds_since_last_input()
+
+    old_kb.stop.assert_not_called()
+    gamepad.stop.assert_not_called()
+    mouse.stop.assert_not_called()
+    assert unix.keyboardListener is new_kb
+    new_kb.start.assert_called_once()
+
+
 # ---------------------------------------------------------------------------
 # GamepadListener tests
 # ---------------------------------------------------------------------------
