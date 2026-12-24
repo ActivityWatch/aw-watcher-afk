@@ -1,9 +1,10 @@
 import logging
 import os
 import subprocess
+import sys
 from datetime import datetime
 from time import monotonic, sleep
-from typing import Optional
+from typing import Dict, Optional
 
 from .listeners import GamepadListener, KeyboardListener, MouseListener
 
@@ -127,6 +128,31 @@ _failing_since: Optional[float] = None
 # lock that can no longer be re-confirmed can't pin the watcher AFK forever
 # after the user has unlocked and resumed activity.
 _LOCK_STATE_TRUST_SECONDS = 300.0
+# loginctl is a separate process, so ask at most this often and answer from the
+# last query in between. A lock is then noticed up to this late; until then the
+# ordinary idle timeout applies as before.
+_QUERY_INTERVAL_SECONDS = 30.0
+# When loginctl was last started (time.monotonic()), or None before the first.
+_last_query_at: Optional[float] = None
+# What the last query answered, returned until the next one is due.
+_last_answer = False
+
+
+def _system_env() -> Dict[str, str]:
+    """The environment for a system program, without PyInstaller's libraries.
+
+    The packaged watcher runs with LD_LIBRARY_PATH pointing at its bundled
+    libraries, which a system binary such as loginctl may fail to load with.
+    PyInstaller keeps the original value in LD_LIBRARY_PATH_ORIG.
+    """
+    env = dict(os.environ)
+    if getattr(sys, "frozen", False):
+        orig = env.pop("LD_LIBRARY_PATH_ORIG", None)
+        if orig is not None:
+            env["LD_LIBRARY_PATH"] = orig
+        else:
+            env.pop("LD_LIBRARY_PATH", None)
+    return env
 
 
 def _after_failed_query() -> bool:
@@ -157,6 +183,22 @@ def _after_failed_query() -> bool:
 def is_screen_locked() -> bool:
     """Return True if the logind session reports the screen as locked.
 
+    Queried at most every ``_QUERY_INTERVAL_SECONDS``; calls in between return
+    the last answer.
+    """
+    global _last_query_at, _last_answer
+
+    now = monotonic()
+    if _last_query_at is not None and now - _last_query_at < _QUERY_INTERVAL_SECONDS:
+        return _last_answer
+    _last_query_at = now
+    _last_answer = _query_screen_locked()
+    return _last_answer
+
+
+def _query_screen_locked() -> bool:
+    """Ask logind whether the session's screen is locked.
+
     Reads the session's ``LockedHint`` property, which desktop environments
     and lockers set via logind when the screen locks (GNOME, KDE Plasma, and
     others). Lockers that don't set it (e.g. plain i3lock) are not detected.
@@ -179,6 +221,7 @@ def is_screen_locked() -> bool:
             capture_output=True,
             text=True,
             timeout=2,
+            env=_system_env(),
         )
     except FileNotFoundError:
         logger.info("loginctl not found, screen lock detection disabled")

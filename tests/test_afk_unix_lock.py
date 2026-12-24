@@ -18,6 +18,10 @@ TIMEOUT = subprocess.TimeoutExpired("loginctl", 2)
 class UnixScreenLockTests(unittest.TestCase):
     def setUp(self):
         self._reset()
+        # Most tests here are about single queries; the throttle has its own.
+        patcher = patch.object(unix, "_QUERY_INTERVAL_SECONDS", 0.0)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def tearDown(self):
         self._reset()
@@ -27,6 +31,8 @@ class UnixScreenLockTests(unittest.TestCase):
         unix._loginctl_available = True
         unix._last_locked = False
         unix._failing_since = None
+        unix._last_query_at = None
+        unix._last_answer = False
 
     def _run_at(self, outcomes_by_time):
         """Call is_screen_locked() once per (time, outcome) pair, return results."""
@@ -173,6 +179,54 @@ class UnixScreenLockTests(unittest.TestCase):
         # False (the second call would return False either way).
         self.assertFalse(unix._last_locked)
         self.assertFalse(unix.is_screen_locked())
+
+
+class UnixScreenLockThrottleTests(unittest.TestCase):
+    def setUp(self):
+        UnixScreenLockTests._reset()
+        self.addCleanup(UnixScreenLockTests._reset)
+
+    def test_asks_loginctl_at_most_every_30_seconds(self):
+        answers = [completed("no\n"), completed("yes\n"), completed("no\n")]
+        results = []
+        with patch("aw_watcher_afk.unix.subprocess.run", side_effect=answers) as run:
+            for now in [0.0, 5.0, 29.9, 30.0, 35.0, 60.0]:
+                with patch("aw_watcher_afk.unix.monotonic", return_value=now):
+                    results.append(unix.is_screen_locked())
+        self.assertEqual(results, [False, False, False, True, True, False])
+        self.assertEqual(run.call_count, 3)
+
+
+class SystemEnvTests(unittest.TestCase):
+    def test_unpackaged_environment_is_left_alone(self):
+        env = {"LD_LIBRARY_PATH": "/opt/lib", "PATH": "/bin"}
+        with patch.dict("os.environ", env, clear=True), patch.object(
+            unix.sys, "frozen", False, create=True
+        ):
+            self.assertEqual(unix._system_env(), env)
+
+    def test_packaged_watcher_restores_the_original_library_path(self):
+        env = {"LD_LIBRARY_PATH": "/tmp/_MEI1", "LD_LIBRARY_PATH_ORIG": "/opt/lib"}
+        with patch.dict("os.environ", env, clear=True), patch.object(
+            unix.sys, "frozen", True, create=True
+        ):
+            self.assertEqual(unix._system_env(), {"LD_LIBRARY_PATH": "/opt/lib"})
+
+    def test_packaged_watcher_drops_a_library_path_it_set_itself(self):
+        env = {"LD_LIBRARY_PATH": "/tmp/_MEI1", "PATH": "/bin"}
+        with patch.dict("os.environ", env, clear=True), patch.object(
+            unix.sys, "frozen", True, create=True
+        ):
+            self.assertEqual(unix._system_env(), {"PATH": "/bin"})
+
+    def test_loginctl_gets_the_system_environment(self):
+        UnixScreenLockTests._reset()
+        self.addCleanup(UnixScreenLockTests._reset)
+        with patch.object(unix, "_system_env", return_value={"X": "1"}), patch(
+            "aw_watcher_afk.unix.subprocess.run", return_value=completed("no\n")
+        ) as run:
+            unix.is_screen_locked()
+        self.assertEqual(run.call_args.kwargs["env"], {"X": "1"})
 
 
 if __name__ == "__main__":
