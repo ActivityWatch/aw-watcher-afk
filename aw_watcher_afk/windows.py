@@ -2,6 +2,9 @@ import ctypes
 import time
 from ctypes import POINTER, Structure, c_ulonglong
 from ctypes.wintypes import BOOL, DWORD, UINT
+from typing import Iterator, Tuple
+
+from .media import Probe
 
 ULONGLONG = c_ulonglong
 
@@ -59,6 +62,64 @@ def seconds_since_last_input() -> float:
         return 0.0
 
     return diff_ms / 1000
+
+
+def app_keeps_display_on() -> bool:
+    """True while any program asks Windows to keep the display on, as video
+    players, browsers showing a video and call apps do.
+
+    Needs no admin rights, unlike `powercfg /requests`, but doesn't say which
+    program asks. Playing only sound asks for the system, not the display.
+    """
+    SystemExecutionState = 16
+    ES_DISPLAY_REQUIRED = 0x2
+    state = DWORD()
+    status = ctypes.windll.powrprof.CallNtPowerInformation(  # type: ignore[attr-defined]
+        SystemExecutionState, None, 0, ctypes.byref(state), ctypes.sizeof(state)
+    )
+    if status != 0:
+        raise OSError(f"CallNtPowerInformation failed: {status:#x}")
+    return bool(state.value & ES_DISPLAY_REQUIRED)
+
+
+_MICROPHONE_KEY = (
+    r"Software\Microsoft\Windows\CurrentVersion"
+    r"\CapabilityAccessManager\ConsentStore\microphone"
+)
+
+
+def _microphone_uses(path: str = _MICROPHONE_KEY) -> Iterator[Tuple[int, int]]:
+    """(start, stop) of each program's last microphone use, as Windows records
+    it for its privacy settings. The stop is 0 while the use lasts."""
+    import winreg
+
+    try:
+        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, path)  # type: ignore[attr-defined]
+    except FileNotFoundError:
+        return
+    with key:
+        try:
+            start, _ = winreg.QueryValueEx(key, "LastUsedTimeStart")  # type: ignore[attr-defined]
+            stop, _ = winreg.QueryValueEx(key, "LastUsedTimeStop")  # type: ignore[attr-defined]
+            yield start, stop
+        except FileNotFoundError:
+            pass  # a group of programs, or one that never used it
+        count = winreg.QueryInfoKey(key)[0]  # type: ignore[attr-defined]
+        names = [winreg.EnumKey(key, i) for i in range(count)]  # type: ignore[attr-defined]
+    for name in names:
+        yield from _microphone_uses(path + "\\" + name)
+
+
+def is_microphone_in_use() -> bool:
+    """True while a program records from the microphone."""
+    # FILETIME: 100 ns steps since 1601. A use that began before the computer
+    # started was cut off (power loss) and never got its stop time.
+    now = int((time.time() + 11_644_473_600) * 10_000_000)
+    booted = now - _getTickCount64() * 10_000
+    return any(stop == 0 and start > booted for start, stop in _microphone_uses())
+
+
+MEDIA_PROBES: Tuple[Probe, ...] = (app_keeps_display_on, is_microphone_in_use)
 
 
 if __name__ == "__main__":

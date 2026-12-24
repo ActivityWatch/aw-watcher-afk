@@ -27,3 +27,38 @@ For controller-related or unexplained Windows activity, see the
 [read-only input diagnostic](docs/windows-input-diagnostic.md). It compares
 Windows idle time with aggregate mouse/keyboard injection flags without
 recording input content or changing AFK behavior.
+
+## Count video and calls as activity (opt-in)
+
+Watching a video or sitting in a call without touching the keyboard or mouse
+becomes AFK after the timeout. To count it as activity instead, start the
+watcher with `--detect-media`, or set this in its config and restart it:
+
+```toml
+[aw-watcher-afk]
+detect_media = true
+```
+
+After about 60 seconds without input the watcher asks, at most every 15 seconds:
+
+| | A video is playing | A call is on |
+|---|---|---|
+| **Windows** | a program keeps the display on | a program uses the microphone |
+| **macOS** | the app in front keeps the display on | a program uses the microphone (macOS 14.2 or later) |
+| **Linux** | an app keeps the screen on (GNOME, Cinnamon, MATE, KDE) | a program records from a microphone (`pactl`) |
+
+- Locking the screen always goes AFK (on Linux within 30 seconds, and only if
+  the desktop reports the lock to systemd-logind).
+- Playing only sound, such as music, does not count.
+- When the video or call ends, you become AFK from that moment, not from your
+  last input. Events already stored are not changed.
+- Only whether something was found is used. Which program it was, or anything
+  it shows or says, is neither stored nor logged.
+- If a check fails or isn't available, ordinary idle detection applies.
+
+Known limits: programs that keep the display on or the microphone open all the
+time (such as "caffeine" tools or some noise filters) make you count as present
+until you lock the screen. On Windows and Linux the video may be behind another
+window. On Linux, players that only ask the X server (such as mpv) are not seen,
+and some Firefox versions (153, for one) also keep the screen on for sound in
+the visible tab.
