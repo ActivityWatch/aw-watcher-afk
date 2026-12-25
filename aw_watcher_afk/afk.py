@@ -124,11 +124,15 @@ class AFKWatcher:
                         # observations by the missing time and invalidate the cache.
                         # Large forward wall-clock corrections use the same safe
                         # fallback; rollback never makes an observation younger.
-                        missing = (now - media_previous_wall).total_seconds() - (
-                            media_tick - media_previous_tick
-                        )
+                        elapsed = (now - media_previous_wall).total_seconds()
+                        missing = elapsed - (media_tick - media_previous_tick)
                         if missing > self.settings.poll_time:
                             media_sleep_seconds += missing
+                            resumed_after_gap = True
+                            self.media.reset()
+                        elif elapsed > self.settings.timeout:
+                            # On Windows it runs on during sleep, so the age is
+                            # already right.
                             resumed_after_gap = True
                             self.media.reset()
                     media_previous_wall, media_previous_tick = now, media_tick

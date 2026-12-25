@@ -2,9 +2,10 @@ import ctypes
 import time
 from ctypes import POINTER, Structure, c_ulonglong
 from ctypes.wintypes import BOOL, DWORD, UINT
-from typing import Iterator, Tuple
+from typing import TYPE_CHECKING, Iterator, Tuple
 
-from .media import Probe
+if TYPE_CHECKING:  # so that this file still runs on its own
+    from .media import Probe
 
 ULONGLONG = c_ulonglong
 
@@ -119,7 +120,7 @@ def is_microphone_in_use() -> bool:
     return any(stop == 0 and start > booted for start, stop in _microphone_uses())
 
 
-MEDIA_PROBES: Tuple[Probe, ...] = (app_keeps_display_on, is_microphone_in_use)
+MEDIA_PROBES: "Tuple[Probe, ...]" = (app_keeps_display_on, is_microphone_in_use)
 
 
 if __name__ == "__main__":

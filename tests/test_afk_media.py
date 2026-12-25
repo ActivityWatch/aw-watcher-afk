@@ -177,7 +177,9 @@ class ScriptedMedia:
 
 
 class MediaLoopTests(unittest.TestCase):
-    def run_loop(self, samples, datetime_class=SteppingDatetime, media=None):
+    def run_loop(
+        self, samples, datetime_class=SteppingDatetime, media=None, slept=lambda: 0
+    ):
         """samples: (seconds_since_input, locked, media_active) per poll."""
         SteppingDatetime.calls = 0
         watcher = object.__new__(AFKWatcher)
@@ -194,7 +196,8 @@ class MediaLoopTests(unittest.TestCase):
                 patch(
                     "aw_watcher_afk.afk.monotonic",
                     create=True,
-                    side_effect=lambda: POLL_TIME * (SteppingDatetime.calls - 1),
+                    side_effect=lambda: POLL_TIME * (SteppingDatetime.calls - 1)
+                    + slept(),
                 )
             )
             stack.enter_context(
@@ -331,6 +334,28 @@ class MediaLoopTests(unittest.TestCase):
         # Do not backdate AFK across the preceding watched interval.
         self.assertEqual(calls[-1].kwargs["timestamp"], NOW + MS)
         self.assertEqual(calls[-1].kwargs["duration"], 28805.0)
+
+    def test_sleep_is_afk_where_the_clock_runs_on(self):
+        # Windows: monotonic time includes sleep, and the display request of a
+        # video that was open before is still there after waking up.
+        def slept():
+            return 8 * 3600 if SteppingDatetime.calls > 2 else 0
+
+        class WakeDatetime(SteppingDatetime):
+            @classmethod
+            def now(cls, tz=None):
+                now = SteppingDatetime.now(tz)
+                return now + timedelta(seconds=slept())
+
+        calls = self.run_loop(
+            [(300.0 + POLL_TIME * i, False, True) for i in range(2)]
+            + [(29110.0, False, True)],
+            datetime_class=WakeDatetime,
+            slept=slept,
+        )
+        self.assertTrue(calls[-1].args[0])
+        self.assertEqual(calls[-1].kwargs["timestamp"], self.at(1) + MS)
+        self.assertEqual(calls[-1].kwargs["duration"], 8 * 3600 + POLL_TIME)
 
     def test_playback_after_wake_does_not_erase_sleep(self):
         class WakeDatetime(SteppingDatetime):
