@@ -87,7 +87,10 @@ class UnixScreenLockTests(unittest.TestCase):
             completed("no\n"),
         ]
         with patch.dict("os.environ", {}, clear=True), patch(
-            "aw_watcher_afk.unix.os.getuid", return_value=1000
+            # create=True: Windows has no os.getuid (CI 2026-12-25 windows-latest).
+            "aw_watcher_afk.unix.os.getuid",
+            return_value=1000,
+            create=True,
         ), patch("aw_watcher_afk.unix.subprocess.run", side_effect=answers) as run:
             self.assertTrue(unix.is_screen_locked())
             self.assertFalse(unix.is_screen_locked())
@@ -100,6 +103,15 @@ class UnixScreenLockTests(unittest.TestCase):
                 ["loginctl", "show-session", "c1", "-p", "LockedHint", "--value"],
             ],
         )
+
+    def test_resolve_display_session_when_getuid_is_missing(self):
+        # windows-latest has no os.getuid. The suite still imports unix.py, so
+        # this path must return None instead of AttributeError (CI 2026-12-25).
+        class OsWithoutGetuid:
+            pass
+
+        with patch("aw_watcher_afk.unix.os", OsWithoutGetuid):
+            self.assertIsNone(unix._resolve_display_session({}))
 
     def test_loginctl_error_with_no_prior_state_is_unlocked(self):
         # e.g. "Caller does not belong to any known session"

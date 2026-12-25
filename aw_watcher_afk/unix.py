@@ -174,9 +174,13 @@ def _resolve_display_session(env: Dict[str, str]) -> Optional[str]:
     fails (e.g. GNOME X11 sessions where aw-watcher-afk runs outside the
     login session cgroup).
     """
+    getuid = getattr(os, "getuid", None)
+    if getuid is None:
+        # Windows has no os.getuid; this module is still imported by the test suite.
+        return None
     try:
         result = subprocess.run(
-            ["loginctl", "show-user", str(os.getuid()), "-p", "Display", "--value"],
+            ["loginctl", "show-user", str(getuid()), "-p", "Display", "--value"],
             capture_output=True,
             text=True,
             timeout=2,
