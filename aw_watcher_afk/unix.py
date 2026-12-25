@@ -131,6 +131,12 @@ _LOCK_STATE_TRUST_SECONDS = 300.0
 # Cached display session ID resolved via ``loginctl show-user`` when the
 # session from $XDG_SESSION_ID or ``auto`` can't be queried.
 _display_session: Optional[str] = None
+# The cached Display session is re-read from logind this often. It stands in for
+# "auto" outside any session, so nothing else notices when the user logs out and
+# back in: the old session can linger (KillUserProcesses=no) with a frozen
+# LockedHint while the user's Display is now a new one.
+_DISPLAY_SESSION_REVALIDATE_SECONDS = 60.0
+_display_session_checked_at: Optional[float] = None
 
 
 # What logind says when there is no session to ask, as opposed to a transient
@@ -242,6 +248,7 @@ def _query_screen_locked() -> bool:
     check recovers on the first successful query.
     """
     global _loginctl_available, _last_locked, _failing_since, _display_session
+    global _display_session_checked_at
 
     if not _loginctl_available:
         return False
@@ -250,6 +257,15 @@ def _query_screen_locked() -> bool:
     # The cached Display session only stands in for "auto": $XDG_SESSION_ID is
     # always tried first, and replaced only when logind doesn't know it.
     explicit_session = os.environ.get("XDG_SESSION_ID")
+    if (
+        not explicit_session
+        and _display_session
+        and monotonic() - (_display_session_checked_at or 0.0)
+        >= _DISPLAY_SESSION_REVALIDATE_SECONDS
+    ):
+        # A failed read keeps the cached session; only a different answer replaces it.
+        _display_session = _resolve_display_session(env) or _display_session
+        _display_session_checked_at = monotonic()
     session = explicit_session or _display_session or "auto"
     try:
         result = subprocess.run(
@@ -277,6 +293,7 @@ def _query_screen_locked() -> bool:
     # locked).
     if result.returncode != 0 and any(m in result.stderr for m in _NO_SESSION):
         _display_session = _resolve_display_session(env)
+        _display_session_checked_at = monotonic()
         if _display_session and _display_session != session:
             try:
                 result = subprocess.run(

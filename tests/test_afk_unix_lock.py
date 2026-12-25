@@ -47,6 +47,7 @@ class UnixScreenLockTests(unittest.TestCase):
         unix._last_locked = False
         unix._failing_since = None
         unix._display_session = None
+        unix._display_session_checked_at = None
 
     def _run_at(self, outcomes_by_time):
         """Call is_screen_locked() once per (time, outcome) pair, return results.
@@ -118,6 +119,57 @@ class UnixScreenLockTests(unittest.TestCase):
                 ["loginctl", "show-session", "c1", "-p", "LockedHint", "--value"],
             ],
         )
+
+    def test_cached_display_session_follows_a_new_login(self):
+        # The watcher runs outside any session and cached c1. The user logs out
+        # (c1 lingers with a frozen LockedHint=yes) and back in as c3. Every query
+        # of c1 succeeds, so only the periodic re-read of Display notices (#88).
+        unix._display_session = "c1"
+        unix._display_session_checked_at = 0.0
+        answers = [
+            completed("c3\n"),
+            completed("no\n"),
+        ]
+        with patch.dict("os.environ", {}, clear=True), patch(
+            "aw_watcher_afk.unix.os.getuid", return_value=1000, create=True
+        ), patch("aw_watcher_afk.unix.monotonic", return_value=1000.0), patch(
+            "aw_watcher_afk.unix.subprocess.run", side_effect=answers
+        ) as run:
+            self.assertFalse(unix.is_screen_locked())
+        self.assertEqual(unix._display_session, "c3")
+        self.assertEqual(
+            [c.args[0] for c in run.call_args_list],
+            [
+                ["loginctl", "show-user", "1000", "-p", "Display", "--value"],
+                ["loginctl", "show-session", "c3", "-p", "LockedHint", "--value"],
+            ],
+        )
+
+    def test_cached_display_session_is_not_reread_every_poll(self):
+        unix._display_session = "c1"
+        unix._display_session_checked_at = 990.0
+        with patch.dict("os.environ", {}, clear=True), patch(
+            "aw_watcher_afk.unix.monotonic", return_value=1000.0
+        ), patch(
+            "aw_watcher_afk.unix.subprocess.run", return_value=completed("no\n")
+        ) as run:
+            unix.is_screen_locked()
+        self.assertEqual(
+            [c.args[0] for c in run.call_args_list],
+            [["loginctl", "show-session", "c1", "-p", "LockedHint", "--value"]],
+        )
+
+    def test_failed_display_reread_keeps_the_cached_session(self):
+        unix._display_session = "c1"
+        unix._display_session_checked_at = 0.0
+        answers = [FAILED, completed("yes\n")]
+        with patch.dict("os.environ", {}, clear=True), patch(
+            "aw_watcher_afk.unix.os.getuid", return_value=1000, create=True
+        ), patch("aw_watcher_afk.unix.monotonic", return_value=1000.0), patch(
+            "aw_watcher_afk.unix.subprocess.run", side_effect=answers
+        ):
+            self.assertTrue(unix.is_screen_locked())
+        self.assertEqual(unix._display_session, "c1")
 
     def test_transient_auto_failure_does_not_switch_to_display_session(self):
         # Without XDG_SESSION_ID, a transient failure of "auto" (not "no
