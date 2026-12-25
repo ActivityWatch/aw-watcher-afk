@@ -16,8 +16,20 @@ FAILED = completed(returncode=1, stderr="Failed to get path for session")
 TIMEOUT = subprocess.TimeoutExpired("loginctl", 2)
 
 
+def isolate_environment(test):
+    """Restore os.environ after the test; drop the host's desktop meanwhile.
+
+    The desktop that runs the tests must not add a second (busctl) query.
+    """
+    patcher = patch.dict(os.environ)
+    patcher.start()
+    test.addCleanup(patcher.stop)
+    os.environ.pop("XDG_CURRENT_DESKTOP", None)
+
+
 class UnixScreenLockTests(unittest.TestCase):
     def setUp(self):
+        isolate_environment(self)
         self._reset()
 
     def tearDown(self):
@@ -29,8 +41,6 @@ class UnixScreenLockTests(unittest.TestCase):
         unix._last_locked = False
         unix._failing_since = None
         unix._display_session = None
-        # The desktop that runs the tests must not add a second query.
-        os.environ.pop("XDG_CURRENT_DESKTOP", None)
 
     def _run_at(self, outcomes_by_time):
         """Call is_screen_locked() once per (time, outcome) pair, return results.
@@ -224,6 +234,7 @@ class UnixScreenLockTests(unittest.TestCase):
 
 class UnixScreenLockPollingTests(unittest.TestCase):
     def setUp(self):
+        isolate_environment(self)
         UnixScreenLockTests._reset()
         self.addCleanup(UnixScreenLockTests._reset)
 
@@ -248,6 +259,8 @@ class UnixScreenLockPollingTests(unittest.TestCase):
             completed(returncode=1, stderr="No session '7' known"),
             completed("c2\n"),
             completed("yes\n"),
+            completed(returncode=1, stderr="No session '7' known"),
+            completed("c2\n"),
             completed("no\n"),
         ]
         with patch.dict("os.environ", {"XDG_SESSION_ID": "7"}, clear=True), patch(
@@ -261,13 +274,35 @@ class UnixScreenLockPollingTests(unittest.TestCase):
                 ["loginctl", "show-session", "7", "-p", "LockedHint", "--value"],
                 ["loginctl", "show-user", "1000", "-p", "Display", "--value"],
                 ["loginctl", "show-session", "c2", "-p", "LockedHint", "--value"],
+                ["loginctl", "show-session", "7", "-p", "LockedHint", "--value"],
+                ["loginctl", "show-user", "1000", "-p", "Display", "--value"],
                 ["loginctl", "show-session", "c2", "-p", "LockedHint", "--value"],
             ],
+        )
+
+    def test_transient_failure_keeps_using_xdg_session_id(self):
+        # Watcher in a second graphical session c5; the user's Display session
+        # is c2. One failed query must not move later polls to c2.
+        answers = [
+            FAILED,
+            completed("c2\n"),
+            completed("no\n"),
+            completed("yes\n"),
+        ]
+        with patch.dict("os.environ", {"XDG_SESSION_ID": "c5"}, clear=True), patch(
+            "aw_watcher_afk.unix.os.getuid", return_value=1000, create=True
+        ), patch("aw_watcher_afk.unix.subprocess.run", side_effect=answers) as run:
+            unix.is_screen_locked()
+            self.assertTrue(unix.is_screen_locked())
+        self.assertEqual(
+            run.call_args_list[-1].args[0],
+            ["loginctl", "show-session", "c5", "-p", "LockedHint", "--value"],
         )
 
 
 class LockersWithoutHintTests(unittest.TestCase):
     def setUp(self):
+        isolate_environment(self)
         UnixScreenLockTests._reset()
         self.addCleanup(UnixScreenLockTests._reset)
 

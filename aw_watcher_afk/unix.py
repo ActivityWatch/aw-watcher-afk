@@ -243,9 +243,10 @@ def _query_screen_locked() -> bool:
         return False
 
     env = _system_env()
-    # A resolved display session is only cached after the first choice failed,
-    # so it takes precedence over $XDG_SESSION_ID and "auto".
-    session = _display_session or os.environ.get("XDG_SESSION_ID") or "auto"
+    # $XDG_SESSION_ID is always tried first, so one transient failure can't
+    # switch a watcher in a second graphical session to the user's Display
+    # session for good; the cached Display session only stands in for "auto".
+    session = os.environ.get("XDG_SESSION_ID") or _display_session or "auto"
     try:
         result = subprocess.run(
             ["loginctl", "show-session", session, "-p", "LockedHint", "--value"],
