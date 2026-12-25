@@ -34,6 +34,7 @@ class UnixScreenLockTests(unittest.TestCase):
         unix._failing_since = None
         unix._last_query_at = None
         unix._last_answer = False
+        unix._display_session = None
         # The desktop that runs the tests must not add a second query.
         os.environ.pop("XDG_CURRENT_DESKTOP", None)
 
@@ -41,9 +42,9 @@ class UnixScreenLockTests(unittest.TestCase):
         """Call is_screen_locked() once per (time, outcome) pair, return results."""
         results = []
         for now, outcome in outcomes_by_time:
-            with patch("aw_watcher_afk.unix.monotonic", return_value=now), patch(
-                "aw_watcher_afk.unix.subprocess.run", side_effect=[outcome]
-            ):
+            with patch.dict("os.environ", {"XDG_SESSION_ID": "c1"}, clear=False), patch(
+                "aw_watcher_afk.unix.monotonic", return_value=now
+            ), patch("aw_watcher_afk.unix.subprocess.run", side_effect=[outcome]):
                 results.append(unix.is_screen_locked())
         return results
 
@@ -76,9 +77,35 @@ class UnixScreenLockTests(unittest.TestCase):
             unix.is_screen_locked()
         self.assertEqual(run.call_args.args[0][2], "auto")
 
+    def test_resolves_display_session_when_auto_fails(self):
+        # GNOME X11 may omit XDG_SESSION_ID and run outside the login cgroup so
+        # "auto" fails; fall back to the user's Display session and cache it.
+        answers = [
+            FAILED,
+            completed("c1\n"),
+            completed("yes\n"),
+            completed("no\n"),
+        ]
+        with patch.dict("os.environ", {}, clear=True), patch(
+            "aw_watcher_afk.unix.os.getuid", return_value=1000
+        ), patch("aw_watcher_afk.unix.subprocess.run", side_effect=answers) as run:
+            self.assertTrue(unix.is_screen_locked())
+            self.assertFalse(unix.is_screen_locked())
+        self.assertEqual(
+            [c.args[0] for c in run.call_args_list],
+            [
+                ["loginctl", "show-session", "auto", "-p", "LockedHint", "--value"],
+                ["loginctl", "show-user", "1000", "-p", "Display", "--value"],
+                ["loginctl", "show-session", "c1", "-p", "LockedHint", "--value"],
+                ["loginctl", "show-session", "c1", "-p", "LockedHint", "--value"],
+            ],
+        )
+
     def test_loginctl_error_with_no_prior_state_is_unlocked(self):
         # e.g. "Caller does not belong to any known session"
-        with patch("aw_watcher_afk.unix.subprocess.run", return_value=FAILED):
+        with patch.dict("os.environ", {"XDG_SESSION_ID": "c1"}, clear=False), patch(
+            "aw_watcher_afk.unix.subprocess.run", return_value=FAILED
+        ):
             self.assertFalse(unix.is_screen_locked())
         self.assertTrue(unix._loginctl_available)
 
@@ -261,12 +288,19 @@ class SystemEnvTests(unittest.TestCase):
         ):
             self.assertEqual(unix._system_env(), env)
 
-    def test_packaged_watcher_restores_the_original_library_path(self):
-        env = {"LD_LIBRARY_PATH": "/tmp/_MEI1", "LD_LIBRARY_PATH_ORIG": "/opt/lib"}
+    def test_packaged_watcher_clears_nested_pyinstaller_library_path(self):
+        # aw-qt (also a PyInstaller binary) passes its bundle dir as
+        # LD_LIBRARY_PATH, which aw-watcher-afk saves as LD_LIBRARY_PATH_ORIG.
+        # Restoring LD_LIBRARY_PATH_ORIG would still break system binaries.
+        env = {
+            "LD_LIBRARY_PATH": "/home/user/activitywatch/aw-watcher-afk",
+            "LD_LIBRARY_PATH_ORIG": "/home/user/activitywatch",
+            "PATH": "/bin",
+        }
         with patch.dict("os.environ", env, clear=True), patch.object(
             unix.sys, "frozen", True, create=True
         ):
-            self.assertEqual(unix._system_env(), {"LD_LIBRARY_PATH": "/opt/lib"})
+            self.assertEqual(unix._system_env(), {"PATH": "/bin"})
 
     def test_packaged_watcher_drops_a_library_path_it_set_itself(self):
         env = {"LD_LIBRARY_PATH": "/tmp/_MEI1", "PATH": "/bin"}

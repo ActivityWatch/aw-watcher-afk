@@ -138,6 +138,9 @@ _QUERY_INTERVAL_SECONDS = 30.0
 _last_query_at: Optional[float] = None
 # What the last query answered; returned until the next one is due while unlocked.
 _last_answer = False
+# Cached display session ID resolved via ``loginctl show-user`` when
+# $XDG_SESSION_ID is unset and ``loginctl show-session auto`` fails.
+_display_session: Optional[str] = None
 
 
 # Desktops whose locker never sets LockedHint, and the name it answers to on the
@@ -152,17 +155,41 @@ def _system_env() -> Dict[str, str]:
     """The environment for a system program, without PyInstaller's libraries.
 
     The packaged watcher runs with LD_LIBRARY_PATH pointing at its bundled
-    libraries, which a system binary such as loginctl may fail to load with.
-    PyInstaller keeps the original value in LD_LIBRARY_PATH_ORIG.
+    libraries, which a system binary such as loginctl or busctl may fail to
+    load with. When aw-qt (also a PyInstaller binary) spawns aw-watcher-afk,
+    aw-qt's bundle directory is inherited as LD_LIBRARY_PATH_ORIG, so restoring
+    LD_LIBRARY_PATH_ORIG still breaks system binaries. Clear both when frozen.
     """
     env = dict(os.environ)
     if getattr(sys, "frozen", False):
-        orig = env.pop("LD_LIBRARY_PATH_ORIG", None)
-        if orig is not None:
-            env["LD_LIBRARY_PATH"] = orig
-        else:
-            env.pop("LD_LIBRARY_PATH", None)
+        env.pop("LD_LIBRARY_PATH", None)
+        env.pop("LD_LIBRARY_PATH_ORIG", None)
     return env
+
+
+def _resolve_display_session(env: Dict[str, str]) -> Optional[str]:
+    """Ask logind for the current user's primary graphical session ID.
+
+    Used when $XDG_SESSION_ID is unset and ``loginctl show-session auto``
+    fails (e.g. GNOME X11 sessions where aw-watcher-afk runs outside the
+    login session cgroup).
+    """
+    try:
+        result = subprocess.run(
+            ["loginctl", "show-user", str(os.getuid()), "-p", "Display", "--value"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            env=env,
+        )
+    except (OSError, subprocess.TimeoutExpired) as e:
+        logger.debug(f"Failed to resolve display session: {e}")
+        return None
+    if result.returncode != 0:
+        logger.debug(f"loginctl show-user failed: {result.stderr.strip()}")
+        return None
+    session = result.stdout.strip()
+    return session or None
 
 
 def _after_failed_query() -> bool:
@@ -225,19 +252,21 @@ def _query_screen_locked() -> bool:
     ``_LOCK_STATE_TRUST_SECONDS``, after which it falls back to unlocked. The
     check recovers on the first successful query.
     """
-    global _loginctl_available, _last_locked, _failing_since
+    global _loginctl_available, _last_locked, _failing_since, _display_session
 
     if not _loginctl_available:
         return False
 
-    session = os.environ.get("XDG_SESSION_ID") or "auto"
+    env = _system_env()
+    explicit_session = os.environ.get("XDG_SESSION_ID")
+    session = explicit_session or _display_session or "auto"
     try:
         result = subprocess.run(
             ["loginctl", "show-session", session, "-p", "LockedHint", "--value"],
             capture_output=True,
             text=True,
             timeout=2,
-            env=_system_env(),
+            env=env,
         )
     except FileNotFoundError:
         logger.info("loginctl not found, screen lock detection disabled")
@@ -247,6 +276,30 @@ def _query_screen_locked() -> bool:
     except (OSError, subprocess.TimeoutExpired) as e:
         logger.debug(f"Failed to query screen lock state: {e}")
         return _after_failed_query()
+
+    if result.returncode != 0 and not explicit_session:
+        _display_session = _resolve_display_session(env)
+        if _display_session and _display_session != session:
+            try:
+                result = subprocess.run(
+                    [
+                        "loginctl",
+                        "show-session",
+                        _display_session,
+                        "-p",
+                        "LockedHint",
+                        "--value",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=2,
+                    env=env,
+                )
+            except (OSError, subprocess.TimeoutExpired) as e:
+                logger.debug(
+                    f"Failed to query display session {_display_session}: {e}"
+                )
+                return _after_failed_query()
 
     if result.returncode != 0:
         logger.debug(f"loginctl failed: {result.stderr.strip()}")
