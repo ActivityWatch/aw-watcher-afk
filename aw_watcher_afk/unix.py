@@ -243,10 +243,10 @@ def _query_screen_locked() -> bool:
         return False
 
     env = _system_env()
-    # $XDG_SESSION_ID is always tried first, so one transient failure can't
-    # switch a watcher in a second graphical session to the user's Display
-    # session for good; the cached Display session only stands in for "auto".
-    session = os.environ.get("XDG_SESSION_ID") or _display_session or "auto"
+    # The cached Display session only stands in for "auto": $XDG_SESSION_ID is
+    # always tried first, and replaced only when logind doesn't know it.
+    explicit_session = os.environ.get("XDG_SESSION_ID")
+    session = explicit_session or _display_session or "auto"
     try:
         result = subprocess.run(
             ["loginctl", "show-session", session, "-p", "LockedHint", "--value"],
@@ -264,7 +264,13 @@ def _query_screen_locked() -> bool:
         logger.debug(f"Failed to query screen lock state: {e}")
         return _after_failed_query()
 
-    if result.returncode != 0:
+    # A stale $XDG_SESSION_ID (e.g. inherited from a tmux server of an earlier
+    # login) fails with logind's "No session 'ID' known". Any other failure of
+    # a known session is transient and must not borrow another session's
+    # LockedHint (a watcher in session c5 would go AFK while c2 is locked).
+    if result.returncode != 0 and (
+        not explicit_session or "No session" in result.stderr
+    ):
         _display_session = _resolve_display_session(env)
         if _display_session and _display_session != session:
             try:

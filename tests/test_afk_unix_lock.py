@@ -254,12 +254,18 @@ class UnixScreenLockPollingTests(unittest.TestCase):
     def test_stale_xdg_session_id_falls_back_to_display_session(self):
         # A watcher started from a tmux server of an earlier login inherits
         # that login's XDG_SESSION_ID; logind no longer knows it. Resolve the
-        # user's Display session and keep using it on later polls.
+        # user's Display session for every poll while the ID stays unknown.
         answers = [
-            completed(returncode=1, stderr="No session '7' known"),
+            completed(
+                returncode=1,
+                stderr="Failed to get path for session '7': No session '7' known",
+            ),
             completed("c2\n"),
             completed("yes\n"),
-            completed(returncode=1, stderr="No session '7' known"),
+            completed(
+                returncode=1,
+                stderr="Failed to get path for session '7': No session '7' known",
+            ),
             completed("c2\n"),
             completed("no\n"),
         ]
@@ -282,21 +288,17 @@ class UnixScreenLockPollingTests(unittest.TestCase):
 
     def test_transient_failure_keeps_using_xdg_session_id(self):
         # Watcher in a second graphical session c5; the user's Display session
-        # is c2. One failed query must not move later polls to c2.
-        answers = [
-            FAILED,
-            completed("c2\n"),
-            completed("no\n"),
-            completed("yes\n"),
-        ]
+        # c2 is locked in the background. A failure that isn't "No session"
+        # must not report c2's lock as c5's, not even for that one poll.
+        answers = [FAILED, completed("yes\n")]
         with patch.dict("os.environ", {"XDG_SESSION_ID": "c5"}, clear=True), patch(
             "aw_watcher_afk.unix.os.getuid", return_value=1000, create=True
         ), patch("aw_watcher_afk.unix.subprocess.run", side_effect=answers) as run:
-            unix.is_screen_locked()
+            self.assertFalse(unix.is_screen_locked())
             self.assertTrue(unix.is_screen_locked())
         self.assertEqual(
-            run.call_args_list[-1].args[0],
-            ["loginctl", "show-session", "c5", "-p", "LockedHint", "--value"],
+            [c.args[0] for c in run.call_args_list],
+            [["loginctl", "show-session", "c5", "-p", "LockedHint", "--value"]] * 2,
         )
 
 
