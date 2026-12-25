@@ -1,3 +1,4 @@
+import os
 import subprocess
 import unittest
 from unittest.mock import patch
@@ -33,6 +34,8 @@ class UnixScreenLockTests(unittest.TestCase):
         unix._failing_since = None
         unix._last_query_at = None
         unix._last_answer = False
+        # The desktop that runs the tests must not add a second query.
+        os.environ.pop("XDG_CURRENT_DESKTOP", None)
 
     def _run_at(self, outcomes_by_time):
         """Call is_screen_locked() once per (time, outcome) pair, return results."""
@@ -207,6 +210,47 @@ class UnixScreenLockThrottleTests(unittest.TestCase):
                     results.append(unix.is_screen_locked())
         self.assertEqual(results, [True, True, False, False])
         self.assertEqual(run.call_count, 3)
+
+
+class LockersWithoutHintTests(unittest.TestCase):
+    def setUp(self):
+        UnixScreenLockTests._reset()
+        self.addCleanup(UnixScreenLockTests._reset)
+
+    def _ask(self, desktop, *answers):
+        unix._last_query_at = None
+        with patch.dict("os.environ", {"XDG_CURRENT_DESKTOP": desktop}), patch(
+            "aw_watcher_afk.unix.subprocess.run", side_effect=answers
+        ) as run:
+            return unix.is_screen_locked(), run
+
+    def test_cinnamon_and_xfce_are_asked_themselves(self):
+        for desktop, name, path in [
+            ("X-Cinnamon", "org.cinnamon.ScreenSaver", "/org/cinnamon/ScreenSaver"),
+            ("XFCE", "org.xfce.ScreenSaver", "/org/xfce/ScreenSaver"),
+        ]:
+            locked, run = self._ask(desktop, completed("no\n"), completed("b true\n"))
+            self.assertTrue(locked)
+            command = run.call_args.args[0]
+            self.assertEqual(command[0], "busctl")
+            self.assertIn("--auto-start=no", command)
+            self.assertEqual(command[-4:], [name, path, name, "GetActive"])
+            locked, _ = self._ask(desktop, completed("no\n"), completed("b false\n"))
+            self.assertFalse(locked)
+
+    def test_a_locker_that_does_not_answer_is_unlocked(self):
+        for answer in [FAILED, TIMEOUT, FileNotFoundError("busctl")]:
+            locked, _ = self._ask("XFCE", completed("no\n"), answer)
+            self.assertFalse(locked)
+        self.assertTrue(unix._loginctl_available)
+
+    def test_the_hint_is_enough_and_other_desktops_are_not_asked(self):
+        locked, run = self._ask("XFCE", completed("yes\n"))
+        self.assertTrue(locked)
+        self.assertEqual(run.call_count, 1)
+        locked, run = self._ask("ubuntu:GNOME", completed("no\n"))
+        self.assertFalse(locked)
+        self.assertEqual(run.call_count, 1)
 
 
 class SystemEnvTests(unittest.TestCase):

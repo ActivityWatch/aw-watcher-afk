@@ -140,6 +140,14 @@ _last_query_at: Optional[float] = None
 _last_answer = False
 
 
+# Desktops whose locker never sets LockedHint, and the name it answers to on the
+# session bus. The key is what the desktop puts into $XDG_CURRENT_DESKTOP.
+_LOCKERS_WITHOUT_HINT = {
+    "X-CINNAMON": "org.cinnamon.ScreenSaver",
+    "XFCE": "org.xfce.ScreenSaver",
+}
+
+
 def _system_env() -> Dict[str, str]:
     """The environment for a system program, without PyInstaller's libraries.
 
@@ -208,7 +216,8 @@ def _query_screen_locked() -> bool:
 
     Reads the session's ``LockedHint`` property, which desktop environments
     and lockers set via logind when the screen locks (GNOME, KDE Plasma, and
-    others). Lockers that don't set it (e.g. plain i3lock) are not detected.
+    others). Cinnamon's and Xfce's lockers don't, so there the locker itself is
+    asked too. Others that don't set it (e.g. plain i3lock) are not detected.
 
     Uses ``$XDG_SESSION_ID`` if set, else logind's ``auto`` session (the
     caller's session, or the user's display session). If a query fails, the
@@ -243,8 +252,45 @@ def _query_screen_locked() -> bool:
         logger.debug(f"loginctl failed: {result.stderr.strip()}")
         return _after_failed_query()
     _failing_since = None
-    _last_locked = result.stdout.strip() == "yes"
+    _last_locked = result.stdout.strip() == "yes" or _locker_is_active()
     return _last_locked
+
+
+def _locker_is_active() -> bool:
+    """Ask the desktop's own locker, where it is known not to set LockedHint.
+
+    busctl comes with systemd, like loginctl. Anything but a clear yes counts as
+    unlocked: a locker that isn't running (or another one in its place) must not
+    hold the user AFK.
+    """
+    desktops = os.environ.get("XDG_CURRENT_DESKTOP", "").upper().split(":")
+    name = next(
+        (_LOCKERS_WITHOUT_HINT[d] for d in desktops if d in _LOCKERS_WITHOUT_HINT), None
+    )
+    if name is None:
+        return False
+    path = "/" + name.replace(".", "/")
+    try:
+        result = subprocess.run(
+            [
+                "busctl",
+                "--user",
+                "--auto-start=no",
+                "call",
+                name,
+                path,
+                name,
+                "GetActive",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            env=_system_env(),
+        )
+    except (OSError, subprocess.TimeoutExpired) as e:
+        logger.debug(f"Failed to ask {name}: {e}")
+        return False
+    return result.stdout.strip() == "b true"
 
 
 if __name__ == "__main__":
