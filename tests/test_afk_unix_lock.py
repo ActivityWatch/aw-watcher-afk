@@ -19,10 +19,6 @@ TIMEOUT = subprocess.TimeoutExpired("loginctl", 2)
 class UnixScreenLockTests(unittest.TestCase):
     def setUp(self):
         self._reset()
-        # Most tests here are about single queries; the throttle has its own.
-        patcher = patch.object(unix, "_QUERY_INTERVAL_SECONDS", 0.0)
-        patcher.start()
-        self.addCleanup(patcher.stop)
 
     def tearDown(self):
         self._reset()
@@ -32,19 +28,22 @@ class UnixScreenLockTests(unittest.TestCase):
         unix._loginctl_available = True
         unix._last_locked = False
         unix._failing_since = None
-        unix._last_query_at = None
-        unix._last_answer = False
         unix._display_session = None
         # The desktop that runs the tests must not add a second query.
         os.environ.pop("XDG_CURRENT_DESKTOP", None)
 
     def _run_at(self, outcomes_by_time):
-        """Call is_screen_locked() once per (time, outcome) pair, return results."""
+        """Call is_screen_locked() once per (time, outcome) pair, return results.
+
+        No display session resolves, so a failure stays a single failed query.
+        """
         results = []
         for now, outcome in outcomes_by_time:
             with patch.dict("os.environ", {"XDG_SESSION_ID": "c1"}, clear=False), patch(
                 "aw_watcher_afk.unix.monotonic", return_value=now
-            ), patch("aw_watcher_afk.unix.subprocess.run", side_effect=[outcome]):
+            ), patch.object(unix, "_resolve_display_session", return_value=None), patch(
+                "aw_watcher_afk.unix.subprocess.run", side_effect=[outcome]
+            ):
                 results.append(unix.is_screen_locked())
         return results
 
@@ -223,32 +222,48 @@ class UnixScreenLockTests(unittest.TestCase):
         self.assertFalse(unix.is_screen_locked())
 
 
-class UnixScreenLockThrottleTests(unittest.TestCase):
+class UnixScreenLockPollingTests(unittest.TestCase):
     def setUp(self):
         UnixScreenLockTests._reset()
         self.addCleanup(UnixScreenLockTests._reset)
 
-    def test_asks_loginctl_at_most_every_30_seconds(self):
+    def test_a_short_lock_is_seen_on_the_next_poll(self):
+        # afk.py polls every poll_time (5s). A lock shorter than the old 30s
+        # query interval was answered from the cached "unlocked" and never
+        # recorded (Greptile P1 on #88); every poll must ask logind.
         answers = [completed("no\n"), completed("yes\n"), completed("no\n")]
         results = []
         with patch("aw_watcher_afk.unix.subprocess.run", side_effect=answers) as run:
-            for now in [0.0, 5.0, 29.9, 30.0, 35.0, 60.0]:
+            for now in [0.0, 5.0, 10.0]:
                 with patch("aw_watcher_afk.unix.monotonic", return_value=now):
                     results.append(unix.is_screen_locked())
-        self.assertEqual(results, [False, False, False, True, False, False])
+        self.assertEqual(results, [False, True, False])
         self.assertEqual(run.call_count, 3)
 
-    def test_unlock_is_seen_on_the_next_poll(self):
-        # afk.py polls every poll_time (5s); a cached "locked" must not keep
-        # the user AFK for the rest of the 30s window after they unlock.
-        answers = [completed("yes\n"), completed("yes\n"), completed("no\n")]
-        results = []
-        with patch("aw_watcher_afk.unix.subprocess.run", side_effect=answers) as run:
-            for now in [0.0, 5.0, 10.0, 15.0]:
-                with patch("aw_watcher_afk.unix.monotonic", return_value=now):
-                    results.append(unix.is_screen_locked())
-        self.assertEqual(results, [True, True, False, False])
-        self.assertEqual(run.call_count, 3)
+    def test_stale_xdg_session_id_falls_back_to_display_session(self):
+        # A watcher started from a tmux server of an earlier login inherits
+        # that login's XDG_SESSION_ID; logind no longer knows it. Resolve the
+        # user's Display session and keep using it on later polls.
+        answers = [
+            completed(returncode=1, stderr="No session '7' known"),
+            completed("c2\n"),
+            completed("yes\n"),
+            completed("no\n"),
+        ]
+        with patch.dict("os.environ", {"XDG_SESSION_ID": "7"}, clear=True), patch(
+            "aw_watcher_afk.unix.os.getuid", return_value=1000, create=True
+        ), patch("aw_watcher_afk.unix.subprocess.run", side_effect=answers) as run:
+            self.assertTrue(unix.is_screen_locked())
+            self.assertFalse(unix.is_screen_locked())
+        self.assertEqual(
+            [c.args[0] for c in run.call_args_list],
+            [
+                ["loginctl", "show-session", "7", "-p", "LockedHint", "--value"],
+                ["loginctl", "show-user", "1000", "-p", "Display", "--value"],
+                ["loginctl", "show-session", "c2", "-p", "LockedHint", "--value"],
+                ["loginctl", "show-session", "c2", "-p", "LockedHint", "--value"],
+            ],
+        )
 
 
 class LockersWithoutHintTests(unittest.TestCase):
@@ -257,7 +272,6 @@ class LockersWithoutHintTests(unittest.TestCase):
         self.addCleanup(UnixScreenLockTests._reset)
 
     def _ask(self, desktop, *answers):
-        unix._last_query_at = None
         with patch.dict("os.environ", {"XDG_CURRENT_DESKTOP": desktop}), patch(
             "aw_watcher_afk.unix.subprocess.run", side_effect=answers
         ) as run:

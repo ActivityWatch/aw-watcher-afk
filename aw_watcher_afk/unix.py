@@ -128,18 +128,8 @@ _failing_since: Optional[float] = None
 # lock that can no longer be re-confirmed can't pin the watcher AFK forever
 # after the user has unlocked and resumed activity.
 _LOCK_STATE_TRUST_SECONDS = 300.0
-# loginctl is a separate process, so while the screen is unlocked ask at most
-# this often and answer from the last query in between. A lock is then noticed
-# up to this late; until then the ordinary idle timeout applies as before. A
-# locked answer is never reused, so an unlock is noticed on the next poll
-# instead of holding the user AFK while they are typing.
-_QUERY_INTERVAL_SECONDS = 30.0
-# When loginctl was last started (time.monotonic()), or None before the first.
-_last_query_at: Optional[float] = None
-# What the last query answered; returned until the next one is due while unlocked.
-_last_answer = False
-# Cached display session ID resolved via ``loginctl show-user`` when
-# $XDG_SESSION_ID is unset and ``loginctl show-session auto`` fails.
+# Cached display session ID resolved via ``loginctl show-user`` when the
+# session from $XDG_SESSION_ID or ``auto`` can't be queried.
 _display_session: Optional[str] = None
 
 
@@ -170,9 +160,9 @@ def _system_env() -> Dict[str, str]:
 def _resolve_display_session(env: Dict[str, str]) -> Optional[str]:
     """Ask logind for the current user's primary graphical session ID.
 
-    Used when $XDG_SESSION_ID is unset and ``loginctl show-session auto``
-    fails (e.g. GNOME X11 sessions where aw-watcher-afk runs outside the
-    login session cgroup).
+    Used when the session from $XDG_SESSION_ID or ``auto`` can't be queried
+    (e.g. GNOME X11 sessions where aw-watcher-afk runs outside the login
+    session cgroup, or a stale $XDG_SESSION_ID from an earlier login).
     """
     getuid = getattr(os, "getuid", None)
     if getuid is None:
@@ -224,22 +214,11 @@ def _after_failed_query() -> bool:
 def is_screen_locked() -> bool:
     """Return True if the logind session reports the screen as locked.
 
-    While unlocked, queried at most every ``_QUERY_INTERVAL_SECONDS``; calls in
-    between return the last answer. While locked, every call queries, so an
-    unlock is seen at once.
+    Queried on every poll. One loginctl call costs about 5 ms wall and 3.5 ms
+    CPU, so at the default 5 s poll that is under 0.1% of a core; caching the
+    answer would let short locks go unrecorded and start AFK late.
     """
-    global _last_query_at, _last_answer
-
-    now = monotonic()
-    if (
-        not _last_answer
-        and _last_query_at is not None
-        and now - _last_query_at < _QUERY_INTERVAL_SECONDS
-    ):
-        return _last_answer
-    _last_query_at = now
-    _last_answer = _query_screen_locked()
-    return _last_answer
+    return _query_screen_locked()
 
 
 def _query_screen_locked() -> bool:
@@ -251,7 +230,9 @@ def _query_screen_locked() -> bool:
     asked too. Others that don't set it (e.g. plain i3lock) are not detected.
 
     Uses ``$XDG_SESSION_ID`` if set, else logind's ``auto`` session (the
-    caller's session, or the user's display session). If a query fails, the
+    caller's session, or the user's display session). If that session can't be
+    queried (e.g. a stale ``$XDG_SESSION_ID`` inherited from a tmux server of an
+    earlier login), the user's display session is resolved and used instead. If a query fails, the
     last confirmed state is returned (False if there is none yet) for up to
     ``_LOCK_STATE_TRUST_SECONDS``, after which it falls back to unlocked. The
     check recovers on the first successful query.
@@ -262,8 +243,9 @@ def _query_screen_locked() -> bool:
         return False
 
     env = _system_env()
-    explicit_session = os.environ.get("XDG_SESSION_ID")
-    session = explicit_session or _display_session or "auto"
+    # A resolved display session is only cached after the first choice failed,
+    # so it takes precedence over $XDG_SESSION_ID and "auto".
+    session = _display_session or os.environ.get("XDG_SESSION_ID") or "auto"
     try:
         result = subprocess.run(
             ["loginctl", "show-session", session, "-p", "LockedHint", "--value"],
@@ -281,7 +263,7 @@ def _query_screen_locked() -> bool:
         logger.debug(f"Failed to query screen lock state: {e}")
         return _after_failed_query()
 
-    if result.returncode != 0 and not explicit_session:
+    if result.returncode != 0:
         _display_session = _resolve_display_session(env)
         if _display_session and _display_session != session:
             try:
