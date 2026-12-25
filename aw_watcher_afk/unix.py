@@ -133,6 +133,10 @@ _LOCK_STATE_TRUST_SECONDS = 300.0
 _display_session: Optional[str] = None
 
 
+# What logind says when there is no session to ask, as opposed to a transient
+# failure: a session ID it doesn't know, and "auto" from outside any session.
+_NO_SESSION = ("No session", "does not belong to any known session")
+
 # Desktops whose locker never sets LockedHint, and the name it answers to on the
 # session bus. The key is what the desktop puts into $XDG_CURRENT_DESKTOP.
 _LOCKERS_WITHOUT_HINT = {
@@ -264,13 +268,14 @@ def _query_screen_locked() -> bool:
         logger.debug(f"Failed to query screen lock state: {e}")
         return _after_failed_query()
 
-    # A stale $XDG_SESSION_ID (e.g. inherited from a tmux server of an earlier
-    # login) fails with logind's "No session 'ID' known". Any other failure of
-    # a known session is transient and must not borrow another session's
-    # LockedHint (a watcher in session c5 would go AFK while c2 is locked).
-    if result.returncode != 0 and (
-        not explicit_session or "No session" in result.stderr
-    ):
+    # Borrow the Display session only when logind says there is no session to
+    # ask: a stale $XDG_SESSION_ID (e.g. inherited from a tmux server of an
+    # earlier login) fails with "No session 'ID' known", and "auto" outside any
+    # session with "Caller does not belong to any known session". Any other
+    # failure is transient and must not borrow (and, for "auto", cache) another
+    # session's LockedHint (a watcher in session c5 would go AFK while c2 is
+    # locked).
+    if result.returncode != 0 and any(m in result.stderr for m in _NO_SESSION):
         _display_session = _resolve_display_session(env)
         if _display_session and _display_session != session:
             try:
@@ -297,17 +302,23 @@ def _query_screen_locked() -> bool:
     if result.returncode != 0:
         logger.debug(f"loginctl failed: {result.stderr.strip()}")
         return _after_failed_query()
+    locked = result.stdout.strip() == "yes" or _locker_is_active()
+    if locked is None:
+        # The locker is the only lock signal on Cinnamon and Xfce; a failed
+        # question to it is a failed query, not a confirmed unlock.
+        return _after_failed_query()
     _failing_since = None
-    _last_locked = result.stdout.strip() == "yes" or _locker_is_active()
+    _last_locked = locked
     return _last_locked
 
 
-def _locker_is_active() -> bool:
+def _locker_is_active() -> Optional[bool]:
     """Ask the desktop's own locker, where it is known not to set LockedHint.
 
-    busctl comes with systemd, like loginctl. Anything but a clear yes counts as
-    unlocked: a locker that isn't running (or another one in its place) must not
-    hold the user AFK.
+    busctl comes with systemd, like loginctl. Any answer but a clear yes counts
+    as unlocked: a locker that isn't running (or another one in its place) must
+    not hold the user AFK. Returns None if the question timed out or busctl
+    could not be run, so the caller keeps the last confirmed state.
     """
     desktops = os.environ.get("XDG_CURRENT_DESKTOP", "").upper().split(":")
     name = next(
@@ -333,9 +344,11 @@ def _locker_is_active() -> bool:
             timeout=2,
             env=_system_env(),
         )
+    except FileNotFoundError:
+        return False
     except (OSError, subprocess.TimeoutExpired) as e:
         logger.debug(f"Failed to ask {name}: {e}")
-        return False
+        return None
     return result.stdout.strip() == "b true"
 
 

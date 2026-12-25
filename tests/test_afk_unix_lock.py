@@ -14,6 +14,12 @@ def completed(stdout="", returncode=0, stderr=""):
 
 FAILED = completed(returncode=1, stderr="Failed to get path for session")
 TIMEOUT = subprocess.TimeoutExpired("loginctl", 2)
+# What loginctl prints for "auto" from outside any session (systemd 255).
+NO_CALLER_SESSION = completed(
+    returncode=1,
+    stderr="Failed to get path for session 'auto': Caller does not belong to any "
+    "known session and doesn't own any suitable session.",
+)
 
 
 def isolate_environment(test):
@@ -90,7 +96,7 @@ class UnixScreenLockTests(unittest.TestCase):
         # GNOME X11 may omit XDG_SESSION_ID and run outside the login cgroup so
         # "auto" fails; fall back to the user's Display session and cache it.
         answers = [
-            FAILED,
+            NO_CALLER_SESSION,
             completed("c1\n"),
             completed("yes\n"),
             completed("no\n"),
@@ -111,6 +117,22 @@ class UnixScreenLockTests(unittest.TestCase):
                 ["loginctl", "show-session", "c1", "-p", "LockedHint", "--value"],
                 ["loginctl", "show-session", "c1", "-p", "LockedHint", "--value"],
             ],
+        )
+
+    def test_transient_auto_failure_does_not_switch_to_display_session(self):
+        # Without XDG_SESSION_ID, a transient failure of "auto" (not "no
+        # session") must not resolve and cache the Display session: every later
+        # poll would ask that session instead of the caller's (review on #88).
+        answers = [FAILED, completed("no\n")]
+        with patch.dict("os.environ", {}, clear=True), patch(
+            "aw_watcher_afk.unix.os.getuid", return_value=1000, create=True
+        ), patch("aw_watcher_afk.unix.subprocess.run", side_effect=answers) as run:
+            self.assertFalse(unix.is_screen_locked())
+            self.assertFalse(unix.is_screen_locked())
+        self.assertIsNone(unix._display_session)
+        self.assertEqual(
+            [c.args[0] for c in run.call_args_list],
+            [["loginctl", "show-session", "auto", "-p", "LockedHint", "--value"]] * 2,
         )
 
     def test_resolve_display_session_when_getuid_is_missing(self):
@@ -333,6 +355,22 @@ class LockersWithoutHintTests(unittest.TestCase):
             locked, _ = self._ask("XFCE", completed("no\n"), answer)
             self.assertFalse(locked)
         self.assertTrue(unix._loginctl_available)
+
+    def test_a_locker_timeout_while_locked_keeps_locked(self):
+        # On Cinnamon and Xfce the locker is the only lock signal. A busctl
+        # timeout while locked is a failed query, not a confirmed unlock: it
+        # must not emit not-afk and split the locked interval (review on #88).
+        results = []
+        for now, locker in [(0.0, completed("b true\n")), (5.0, TIMEOUT)]:
+            with patch("aw_watcher_afk.unix.monotonic", return_value=now):
+                results.append(self._ask("X-Cinnamon", completed("no\n"), locker)[0])
+        self.assertEqual(results, [True, True])
+        # The failure window still bounds it, as for loginctl.
+        with patch(
+            "aw_watcher_afk.unix.monotonic",
+            return_value=5.0 + unix._LOCK_STATE_TRUST_SECONDS,
+        ):
+            self.assertFalse(self._ask("X-Cinnamon", completed("no\n"), TIMEOUT)[0])
 
     def test_the_hint_is_enough_and_other_desktops_are_not_asked(self):
         locked, run = self._ask("XFCE", completed("yes\n"))
