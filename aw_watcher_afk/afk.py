@@ -2,25 +2,26 @@ import logging
 import os
 import platform
 from datetime import datetime, timedelta, timezone
-from time import sleep
+from time import monotonic, sleep
 from typing import Optional
 
 from aw_client import ActivityWatchClient
 from aw_core.models import Event
 
 from .config import load_config
+from .media import MediaPresence, any_probe
 
 system = platform.system()
 
 if system == "Windows":
     # noreorder
-    from .windows import seconds_since_last_input, is_screen_locked  # fmt: skip
+    from .windows import MEDIA_PROBES, seconds_since_last_input, is_screen_locked  # fmt: skip
 elif system == "Darwin":
     # noreorder
-    from .macos import seconds_since_last_input, is_screen_locked  # fmt: skip
+    from .macos import MEDIA_PROBES, seconds_since_last_input, is_screen_locked  # fmt: skip
 elif system == "Linux":
     # noreorder
-    from .unix import seconds_since_last_input, is_screen_locked  # fmt: skip
+    from .unix import MEDIA_PROBES, seconds_since_last_input, is_screen_locked  # fmt: skip
 else:
     raise Exception(f"Unsupported platform: {system}")
 
@@ -40,6 +41,9 @@ class Settings:
 
 
 class AFKWatcher:
+    # Set when --detect-media is enabled.
+    media: Optional[MediaPresence] = None
+
     def __init__(self, args, testing=False):
         # Read settings from config
         self.settings = Settings(
@@ -52,6 +56,9 @@ class AFKWatcher:
         self.bucketname = "{}_{}".format(
             self.client.client_name, self.client.client_hostname
         )
+
+        if getattr(args, "detect_media", False):
+            self.media = MediaPresence(any_probe(MEDIA_PROBES), self.settings.timeout)
 
         # Store initial parent PID for orphan detection
         self._initial_ppid = os.getppid()
@@ -82,6 +89,11 @@ class AFKWatcher:
         # of AFK). After an unlock without HID input this is later than
         # last_input, which still predates the lock.
         not_afk_start: Optional[datetime] = None
+        # Last time a video or call was observed.
+        media_last_seen: Optional[float] = None
+        media_previous_wall: Optional[datetime] = None
+        media_previous_tick: Optional[float] = None
+        media_sleep_seconds = 0.0
         while True:
             try:
                 if system in ["Darwin", "Linux"] and os.getppid() != self._initial_ppid:
@@ -104,6 +116,50 @@ class AFKWatcher:
                     sleep(self.settings.poll_time)
                     continue
                 locked = is_screen_locked()
+                if self.media is not None:
+                    media_tick = monotonic()
+                    resumed_after_gap = False
+                    if media_previous_wall is not None and media_previous_tick is not None:
+                        # On macOS and Linux monotonic time stops during sleep. Age retained
+                        # observations by the missing time and invalidate the cache.
+                        # Large forward wall-clock corrections use the same safe
+                        # fallback; rollback never makes an observation younger.
+                        elapsed = (now - media_previous_wall).total_seconds()
+                        missing = elapsed - (media_tick - media_previous_tick)
+                        if missing > self.settings.poll_time:
+                            media_sleep_seconds += missing
+                            resumed_after_gap = True
+                            self.media.reset()
+                        elif elapsed > self.settings.timeout:
+                            # On Windows it runs on during sleep, so the age is
+                            # already right.
+                            resumed_after_gap = True
+                            self.media.reset()
+                    media_previous_wall, media_previous_tick = now, media_tick
+                    media_now = media_tick + media_sleep_seconds
+                    # Process pre-sleep inactivity before accepting wake-time
+                    # media: an assertion that survives sleep must not erase the
+                    # gap. The next poll can resume presence from a fresh probe.
+                    if not locked and not resumed_after_gap:
+                        seen_ago = self.media.seconds_since_seen(seconds_since_input)
+                        if seen_ago is not None:
+                            observed = media_now - seen_ago
+                            media_last_seen = max(media_last_seen or observed, observed)
+                    if media_last_seen is not None:
+                        # Media counts as activity at the moment it was last
+                        # observed, so AFK later starts there rather than being
+                        # backdated over the media interval. This also runs on
+                        # the poll that detects a lock, so the lock-triggered
+                        # AFK starts at the lock, not at the last real input.
+                        seconds_since_input = min(
+                            seconds_since_input,
+                            media_now - media_last_seen,
+                        )
+                    if locked:
+                        # Lock always wins, and media seen before the lock must
+                        # not backdate presence into the locked interval.
+                        self.media.reset()
+                        media_last_seen = None
                 last_input = now - timedelta(seconds=seconds_since_input)
                 # An event starting before the not-afk event it follows cannot
                 # merge into it and is stored separately (see aw-watcher-afk#61).

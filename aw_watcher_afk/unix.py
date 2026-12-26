@@ -1,8 +1,12 @@
 import logging
 from datetime import datetime
 from time import sleep
+from typing import Tuple
 
+from .audio import is_microphone_in_use
+from .inhibitors import app_keeps_screen_on
 from .listeners import GamepadListener, KeyboardListener, MouseListener
+from .media import Probe
 
 
 class LastInputUnix:
@@ -111,6 +115,9 @@ def seconds_since_last_input():
 def is_screen_locked() -> bool:
     # TODO: Linux implementation (e.g. logind LockedHint / DBus screensaver)
     return False
+
+
+MEDIA_PROBES: Tuple[Probe, ...] = (app_keeps_screen_on, is_microphone_in_use)
 
 
 if __name__ == "__main__":
