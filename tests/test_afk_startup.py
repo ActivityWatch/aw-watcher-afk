@@ -163,8 +163,14 @@ class OfflineStartupTests(unittest.TestCase):
         self.assertEqual(self.errors, [])
         # disconnect() constructs a new queue from the same SQLite files.
         reopened = self.watcher.client.request_queue._persistqueue
-        self.assertEqual(reopened.qsize(), queued)
-        self.assertEqual(reopened.get(block=False).data["data"], {"status": "not-afk"})
+        saved = [
+            reopened.get(block=False).data["data"]["status"]
+            for _ in range(reopened.qsize())
+        ]
+        self.assertEqual(saved[:queued], ["not-afk", "not-afk", "afk", "afk"])
+        # The return from AFK is still in memory at shutdown. aw-client drops it,
+        # or saves it as well (ActivityWatch/aw-client#141).
+        self.assertIn(saved[queued:], ([], ["not-afk"]))
 
 
 if __name__ == "__main__":
