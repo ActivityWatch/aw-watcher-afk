@@ -1,7 +1,10 @@
 import logging
+import os
+import subprocess
 import sys
 import time
-from time import sleep
+from time import monotonic, sleep
+from typing import Dict, Optional
 
 from .listeners import GamepadListener, KeyboardListener, MouseListener
 
@@ -160,9 +163,284 @@ def seconds_since_last_input():
     return _last_input_unix.seconds_since_last_input()
 
 
+logger = logging.getLogger(__name__)
+
+# Set to False once we know loginctl isn't installed (non-systemd systems),
+# so we stop spawning a process on every poll.
+_loginctl_available = True
+# Last state loginctl confirmed. A failed query returns this instead of
+# False, so a brief failure while locked doesn't read as an unlock.
+_last_locked = False
+# When the current streak of failed queries began (time.monotonic()), or None
+# if the last query succeeded.
+_failing_since: Optional[float] = None
+# How long the last confirmed lock state is trusted while queries keep failing.
+# Long enough to ride out a logind restart or a slow bus, short enough that a
+# lock that can no longer be re-confirmed can't pin the watcher AFK forever
+# after the user has unlocked and resumed activity.
+_LOCK_STATE_TRUST_SECONDS = 300.0
+# Cached display session ID resolved via ``loginctl show-user`` when the
+# session from $XDG_SESSION_ID or ``auto`` can't be queried.
+_display_session: Optional[str] = None
+# The cached Display session is re-read from logind this often. It stands in for
+# "auto" outside any session, so nothing else notices when the user logs out and
+# back in: the old session can linger (KillUserProcesses=no) with a frozen
+# LockedHint while the user's Display is now a new one.
+_DISPLAY_SESSION_REVALIDATE_SECONDS = 60.0
+_display_session_checked_at: Optional[float] = None
+
+
+# What logind says when there is no session to ask, as opposed to a transient
+# failure: a session ID it doesn't know, and "auto" from outside any session.
+_NO_SESSION = ("No session", "does not belong to any known session")
+
+# Desktops whose locker never sets LockedHint, and the name it answers to on the
+# session bus. The key is what the desktop puts into $XDG_CURRENT_DESKTOP.
+_LOCKERS_WITHOUT_HINT = {
+    "X-CINNAMON": "org.cinnamon.ScreenSaver",
+    "XFCE": "org.xfce.ScreenSaver",
+    "MATE": "org.mate.ScreenSaver",
+}
+
+
+def _system_env() -> Dict[str, str]:
+    """The environment for a system program, without PyInstaller's libraries.
+
+    The packaged watcher runs with LD_LIBRARY_PATH pointing at its bundled
+    libraries, which a system binary such as loginctl or busctl may fail to
+    load with. When aw-qt (also a PyInstaller binary) spawns aw-watcher-afk,
+    aw-qt's bundle directory is inherited as LD_LIBRARY_PATH_ORIG, so restoring
+    LD_LIBRARY_PATH_ORIG still breaks system binaries. Clear both when frozen.
+    """
+    env = dict(os.environ)
+    if getattr(sys, "frozen", False):
+        env.pop("LD_LIBRARY_PATH", None)
+        env.pop("LD_LIBRARY_PATH_ORIG", None)
+    return env
+
+
+def _resolve_display_session(env: Dict[str, str]) -> Optional[str]:
+    """Ask logind for the current user's primary graphical session ID.
+
+    Used when the session from $XDG_SESSION_ID or ``auto`` can't be queried
+    (e.g. GNOME X11 sessions where aw-watcher-afk runs outside the login
+    session cgroup, or a stale $XDG_SESSION_ID from an earlier login).
+    """
+    getuid = getattr(os, "getuid", None)
+    if getuid is None:
+        # Windows has no os.getuid; this module is still imported by the test suite.
+        return None
+    try:
+        result = subprocess.run(
+            ["loginctl", "show-user", str(getuid()), "-p", "Display", "--value"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            env=env,
+        )
+    except (OSError, subprocess.TimeoutExpired) as e:
+        logger.debug(f"Failed to resolve display session: {e}")
+        return None
+    if result.returncode != 0:
+        logger.debug(f"loginctl show-user failed: {result.stderr.strip()}")
+        return None
+    session = result.stdout.strip()
+    return session or None
+
+
+def _show_session(
+    session: str, env: Dict[str, str]
+) -> "subprocess.CompletedProcess[str]":
+    """Ask logind for the lock state of a session, and what kind it is."""
+    command = ["loginctl", "show-session", session]
+    for name in ("LockedHint", "State", "Type", "Remote"):
+        command += ["-p", name]
+    return subprocess.run(command, capture_output=True, text=True, timeout=2, env=env)
+
+
+def _properties(output: str) -> Dict[str, str]:
+    """Parse the ``Name=value`` lines of loginctl."""
+    return dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
+
+
+def _is_not_the_desktop(properties: Dict[str, str]) -> bool:
+    """Whether logind knows the session, but the user isn't at a desktop in it.
+
+    A tmux server keeps the session it was started in alive after logout
+    ("closing"), with whatever LockedHint it had. An ssh login never has one.
+    """
+    return properties.get("State") == "closing" or (
+        properties.get("Remote") == "yes" and properties.get("Type") == "tty"
+    )
+
+
+def _after_failed_query() -> bool:
+    """Return the screen-lock state to report after a failed loginctl query.
+
+    A short failure streak keeps the last confirmed state, so a blip while
+    locked doesn't emit a false ``not-afk`` transition and split the locked AFK
+    interval. Once the streak has lasted ``_LOCK_STATE_TRUST_SECONDS`` the
+    confirmed lock can no longer be trusted: we log one warning and fall back to
+    unlocked, so real activity can bring the watcher back from AFK. Recovery is
+    automatic on the first successful query.
+    """
+    global _last_locked, _failing_since
+
+    now = monotonic()
+    if _failing_since is None:
+        _failing_since = now
+    if _last_locked and now - _failing_since >= _LOCK_STATE_TRUST_SECONDS:
+        logger.warning(
+            "loginctl has been failing for %.0fs; no longer trusting the last "
+            "confirmed locked state",
+            now - _failing_since,
+        )
+        _last_locked = False
+    return _last_locked
+
+
 def is_screen_locked() -> bool:
-    # TODO: Linux implementation (e.g. logind LockedHint / DBus screensaver)
-    return False
+    """Return True if the logind session reports the screen as locked.
+
+    Queried on every poll. One loginctl call costs about 5 ms wall and 3.5 ms
+    CPU, so at the default 5 s poll that is under 0.1% of a core; caching the
+    answer would let short locks go unrecorded and start AFK late.
+    """
+    return _query_screen_locked()
+
+
+def _query_screen_locked() -> bool:
+    """Ask logind whether the session's screen is locked.
+
+    Reads the session's ``LockedHint`` property, which desktop environments
+    and lockers set via logind when the screen locks (GNOME, KDE Plasma, and
+    others). Cinnamon's, Xfce's and MATE's lockers don't, so there the locker
+    itself is asked too. Others that don't set it (e.g. plain i3lock) are not detected.
+
+    Uses ``$XDG_SESSION_ID`` if set, else logind's ``auto`` session (the
+    caller's session, or the user's display session). If that session can't be
+    queried (e.g. a stale ``$XDG_SESSION_ID`` inherited from a tmux server of an
+    earlier login), or isn't the user's desktop (that login lingering, or ssh),
+    the user's display session is resolved and used instead. If a query fails, the
+    last confirmed state is returned (False if there is none yet) for up to
+    ``_LOCK_STATE_TRUST_SECONDS``, after which it falls back to unlocked. The
+    check recovers on the first successful query.
+    """
+    global _loginctl_available, _last_locked, _failing_since, _display_session
+    global _display_session_checked_at
+
+    if not _loginctl_available:
+        return False
+
+    env = _system_env()
+    # The cached Display session only stands in for "auto": $XDG_SESSION_ID is
+    # always tried first, and replaced only when logind doesn't know it.
+    explicit_session = os.environ.get("XDG_SESSION_ID")
+    if (
+        not explicit_session
+        and _display_session
+        and monotonic() - (_display_session_checked_at or 0.0)
+        >= _DISPLAY_SESSION_REVALIDATE_SECONDS
+    ):
+        # A failed read keeps the cached session; only a different answer replaces it.
+        _display_session = _resolve_display_session(env) or _display_session
+        _display_session_checked_at = monotonic()
+    session = explicit_session or _display_session or "auto"
+    try:
+        result = _show_session(session, env)
+    except FileNotFoundError:
+        logger.info("loginctl not found, screen lock detection disabled")
+        _loginctl_available = False
+        _last_locked = False
+        return False
+    except (OSError, subprocess.TimeoutExpired) as e:
+        logger.debug(f"Failed to query screen lock state: {e}")
+        return _after_failed_query()
+
+    # Borrow the Display session only when logind says there is no session to
+    # ask: a stale $XDG_SESSION_ID (e.g. inherited from a tmux server of an
+    # earlier login) fails with "No session 'ID' known", and "auto" outside any
+    # session with "Caller does not belong to any known session". The same goes
+    # for a session the user has left, or an ssh login. Any other
+    # failure is transient and must not borrow (and, for "auto", cache) another
+    # session's LockedHint (a watcher in session c5 would go AFK while c2 is
+    # locked).
+    if (
+        _is_not_the_desktop(_properties(result.stdout))
+        if result.returncode == 0
+        else any(m in result.stderr for m in _NO_SESSION)
+    ):
+        _display_session = _resolve_display_session(env)
+        _display_session_checked_at = monotonic()
+        if not _display_session:
+            return _after_failed_query()
+        if _display_session != session:
+            try:
+                result = _show_session(_display_session, env)
+            except (OSError, subprocess.TimeoutExpired) as e:
+                logger.debug(f"Failed to query display session {_display_session}: {e}")
+                return _after_failed_query()
+
+    if result.returncode != 0:
+        logger.debug(f"loginctl failed: {result.stderr.strip()}")
+        return _after_failed_query()
+    properties = _properties(result.stdout)
+    if properties.get("State") == "closing":
+        # The user has left, and logind names no other session as the desktop.
+        # The hint is frozen, so it confirms nothing.
+        return _after_failed_query()
+    locked = properties.get("LockedHint") == "yes" or _locker_is_active()
+    if locked is None:
+        # The locker is the only lock signal on these desktops; a failed
+        # question to it is a failed query, not a confirmed unlock.
+        return _after_failed_query()
+    _failing_since = None
+    _last_locked = locked
+    return _last_locked
+
+
+def _busctl_call(*args: str) -> "subprocess.CompletedProcess[str]":
+    """Call a method on the session bus. busctl comes with systemd, like loginctl."""
+    return subprocess.run(
+        ["busctl", "--user", "--auto-start=no", "call", *args],
+        capture_output=True,
+        text=True,
+        timeout=2,
+        env=_system_env(),
+    )
+
+
+def _locker_is_active() -> Optional[bool]:
+    """Ask the desktop's own locker, where it is known not to set LockedHint.
+
+    A locker that isn't running (or another one in its place) counts as
+    unlocked: it must not hold the user AFK. Returns None if the question
+    failed in any other way, so the caller keeps the last confirmed state.
+    """
+    desktops = os.environ.get("XDG_CURRENT_DESKTOP", "").upper().split(":")
+    name = next(
+        (_LOCKERS_WITHOUT_HINT[d] for d in desktops if d in _LOCKERS_WITHOUT_HINT), None
+    )
+    if name is None:
+        return False
+    bus = "org.freedesktop.DBus"
+    try:
+        result = _busctl_call(name, "/" + name.replace(".", "/"), name, "GetActive")
+        if result.returncode == 0:
+            return result.stdout.strip() == "b true"
+        # Is it just not running? The error text depends on the bus daemon.
+        owned = _busctl_call(
+            bus, "/org/freedesktop/DBus", bus, "NameHasOwner", "s", name
+        )
+    except FileNotFoundError:
+        return False
+    except (OSError, subprocess.TimeoutExpired) as e:
+        logger.debug(f"Failed to ask {name}: {e}")
+        return None
+    if owned.returncode == 0 and owned.stdout.strip() == "b false":
+        return False
+    logger.debug(f"Failed to ask {name}: {result.stderr.strip()}")
+    return None
 
 
 if __name__ == "__main__":
