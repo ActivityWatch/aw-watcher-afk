@@ -7,6 +7,7 @@ NOTE: Logging usage should be commented out before committed, for performance re
 """
 
 import logging
+import sys
 import threading
 import time
 from abc import ABCMeta, abstractmethod
@@ -15,6 +16,20 @@ from typing import Dict, Any, List
 
 logger = logging.getLogger(__name__)
 # logger.setLevel(logging.DEBUG)
+
+
+def _prepare_pynput() -> None:
+    """Run before the first pynput import, which opens an X connection.
+
+    On X11 platforms this lets python-xlib accept the Xauthority records Mutter
+    writes for Xwayland (see xauth.py). aw-watcher-input reuses these listeners,
+    so the hook lives here rather than in the AFK watcher's own startup.
+    """
+    if sys.platform in ("darwin", "win32"):
+        return
+    from . import xauth
+
+    xauth.install()
 
 
 class EventFactory(metaclass=ABCMeta):
@@ -45,9 +60,9 @@ def _key_identity(key):
     character if set, otherwise the virtual key code), so the press and release
     of the same physical key can yield objects that compare unequal — e.g. a
     character key pressed with a modifier may carry a different ``char`` on
-    release. Prefer the platform virtual key code, which is stable for a given
-    physical key; fall back to the key itself for keys without one (e.g. the
-    ``Key`` enum members used for modifiers).
+    release. Prefer the platform virtual key code (on X11, start() replaces
+    pynput's modifier-dependent keysym with the raw X keycode). Fall back to
+    the character or key itself for keys without a virtual key code.
     """
     vk = getattr(key, "vk", None)
     if vk is not None:
@@ -84,9 +99,21 @@ class KeyboardListener(EventFactory):
         self._held_keys_lock = threading.Lock()
 
     def start(self):
+        _prepare_pynput()
         from pynput import keyboard
 
-        self._listener = keyboard.Listener(
+        listener_type = keyboard.Listener
+        if listener_type.__module__ == "pynput.keyboard._xorg":
+            # pynput's X11 vk is a keysym, NOT a physical keycode: Shift,
+            # AltGr or a layout change can change it before release. This
+            # aggregate listener needs no character translation. Keep the
+            # raw X keycode for every key, including modifiers and dead keys.
+            class XorgKeycodeListener(listener_type):
+                def _event_to_key(self, display, event):
+                    return keyboard.KeyCode.from_vk(event.detail)
+
+            listener_type = XorgKeycodeListener
+        self._listener = listener_type(
             on_press=self.on_press, on_release=self.on_release
         )
         self._listener.start()
@@ -160,6 +187,7 @@ class MouseListener(EventFactory):
         )
 
     def start(self):
+        _prepare_pynput()
         from pynput import mouse
 
         self._listener = mouse.Listener(
