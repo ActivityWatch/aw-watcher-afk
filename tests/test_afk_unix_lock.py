@@ -412,6 +412,25 @@ class UnixScreenLockPollingTests(unittest.TestCase):
                 self.assertEqual(unix.is_screen_locked(), before)
             self.assertIsNotNone(unix._failing_since)
 
+    def test_a_frozen_lock_of_the_last_desktop_expires(self):
+        # logind can keep naming a session as the user's desktop while it
+        # lingers after the logout. Every query succeeds and says "locked".
+        left = session("yes", state="closing")
+        limit = unix._LOCK_STATE_TRUST_SECONDS
+        for xdg_session_id in [{"XDG_SESSION_ID": "7"}, {}]:
+            UnixScreenLockTests._reset()
+            unix._last_locked = True
+            unix._display_session = "7"
+            results = []
+            for now in [0.0, limit - 1, limit]:
+                with patch.dict("os.environ", xdg_session_id, clear=True), patch(
+                    "aw_watcher_afk.unix.monotonic", return_value=now
+                ), patch.object(
+                    unix, "_resolve_display_session", return_value="7"
+                ), patch("aw_watcher_afk.unix.subprocess.run", return_value=left):
+                    results.append(unix.is_screen_locked())
+            self.assertEqual(results, [True, True, False])
+
     def test_a_background_or_remote_desktop_is_asked_itself(self):
         for own in [
             session("yes", state="online"),

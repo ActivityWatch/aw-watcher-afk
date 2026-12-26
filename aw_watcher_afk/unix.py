@@ -333,8 +333,12 @@ def _query_screen_locked() -> bool:
     if result.returncode != 0:
         logger.debug(f"loginctl failed: {result.stderr.strip()}")
         return _after_failed_query()
-    hint = _properties(result.stdout).get("LockedHint")
-    locked = hint == "yes" or _locker_is_active()
+    properties = _properties(result.stdout)
+    if properties.get("State") == "closing":
+        # The user has left, and logind names no other session as the desktop.
+        # The hint is frozen, so it confirms nothing.
+        return _after_failed_query()
+    locked = properties.get("LockedHint") == "yes" or _locker_is_active()
     if locked is None:
         # The locker is the only lock signal on these desktops; a failed
         # question to it is a failed query, not a confirmed unlock.
