@@ -86,6 +86,55 @@ class ScreenLockTests(unittest.TestCase):
 
         self.assertEqual([c.args[0] for c in calls], [False, True, True, False])
 
+    def test_unlock_without_new_input_ends_afk_at_unlock(self):
+        # Locked after 90s of idle, then unlocked without HID input (e.g. face
+        # or fingerprint unlock): last_input still predates the lock.
+        calls = self.run_loop([(90.0, True), (100.0, False)])
+
+        unlock = NOW + timedelta(seconds=POLL_TIME)
+        self.assertEqual([c.args[0] for c in calls], [False, True, True, False])
+        # Events starting before the AFK event they follow are inserted out of
+        # order, which the server can turn into same-timestamp duplicates
+        # (aw-watcher-afk#61). The AFK period ends at unlock detection.
+        self.assertEqual(calls[2].kwargs["timestamp"], unlock)
+        self.assertEqual(
+            calls[3].kwargs["timestamp"], unlock + timedelta(milliseconds=1)
+        )
+        for c in calls[2:]:
+            self.assertGreater(c.kwargs["timestamp"], NOW + timedelta(milliseconds=1))
+
+    def test_steady_heartbeat_after_unlock_without_input_stays_ordered(self):
+        # After unlocking with no HID input, the next steady-state not-afk
+        # heartbeat must not fall back to the stale pre-lock last_input: it
+        # would start before the not-afk event it follows and be stored
+        # out of order (the bug the transition fix addresses, one poll later).
+        calls = self.run_loop([(90.0, True), (100.0, False), (105.0, False)])
+
+        unlock = NOW + timedelta(seconds=POLL_TIME)
+        self.assertEqual([c.args[0] for c in calls], [False, True, True, False, False])
+        # The steady-state not-afk heartbeat must stay ordered after the
+        # not-afk event emitted at unlock.
+        self.assertGreaterEqual(calls[4].kwargs["timestamp"], unlock)
+
+    def test_idle_timeout_after_unlock_without_input_starts_afk_at_unlock(self):
+        # Unlocked without input, then idle past the timeout: the new AFK
+        # period must start at unlock detection, not at the stale last_input,
+        # or the AFK event would predate the not-afk event it follows.
+        calls = self.run_loop([(90.0, True), (100.0, False), (185.0, False)])
+
+        unlock = NOW + timedelta(seconds=POLL_TIME)
+        self.assertEqual(
+            [c.args[0] for c in calls], [False, True, True, False, False, True]
+        )
+        # The not-afk event starts at unlock + 1ms; its closing ping must not
+        # predate it, or it is stored as a separate 0-duration event (#61).
+        self.assertEqual(calls[3].kwargs["timestamp"], unlock + timedelta(milliseconds=1))
+        self.assertEqual(calls[4].kwargs["timestamp"], unlock + timedelta(milliseconds=1))
+        self.assertEqual(
+            calls[5].kwargs["timestamp"], unlock + timedelta(milliseconds=2)
+        )
+        self.assertEqual(calls[5].kwargs["duration"], 4.999)
+
     def test_idle_timeout_still_starts_afk_at_last_input(self):
         calls = self.run_loop([(200.0, False)])
 
@@ -96,6 +145,86 @@ class ScreenLockTests(unittest.TestCase):
             calls[1].kwargs["timestamp"], last_input + timedelta(milliseconds=1)
         )
         self.assertEqual(calls[1].kwargs["duration"], 200.0)
+
+    def test_steady_heartbeat_after_afk_timeout_return_stays_ordered(self):
+        # After returning from idle-timeout AFK (no lock), the not-afk event
+        # is sent at afk_end + 1ms.  If no further input arrives before the
+        # next poll, last_input equals afk_end and the naive steady-state
+        # ping would go to afk_end — 1ms before the event it should extend.
+        # That heartbeat fails heartbeat_merge and accumulates as a
+        # same-timestamp duplicate (aw-watcher-afk#61).
+        #
+        # Samples:
+        #   poll 1: 200s idle → becomes AFK
+        #   poll 2: 2s since input → no longer AFK (afk_end = NOW + 5s − 2s)
+        #   poll 3: 7s since input → steady-state, still no new input
+        calls = self.run_loop([(200.0, False), (2.0, False), (7.0, False)])
+
+        # poll 1 → 2 pings (not-afk close + afk start)
+        # poll 2 → 2 pings (afk close + not-afk start)
+        # poll 3 → 1 ping  (steady-state not-afk)
+        self.assertEqual(
+            [c.args[0] for c in calls], [False, True, True, False, False]
+        )
+        # calls[3] is the not-afk transition event at afk_end + 1ms.
+        not_afk_event_ts = calls[3].kwargs["timestamp"]
+        # calls[4] is the first steady-state heartbeat after return from AFK.
+        self.assertGreaterEqual(
+            calls[4].kwargs["timestamp"],
+            not_afk_event_ts,
+            "Steady-state not-afk heartbeat predates the not-afk event"
+            " — would be stored as a same-timestamp duplicate (#61)",
+        )
+
+    def test_steady_heartbeat_sub_millisecond_after_return_stays_ordered(self):
+        # Fractional-millisecond variant (Greptile P1 on #91): on Windows idle
+        # time uses whole milliseconds while `now` includes microseconds, so
+        # last_input can land strictly between not_afk_start and
+        # not_afk_start + 1ms. The steady-state ping must still be clamped to
+        # not_afk_start + 1ms, or it is stored out of order (aw-watcher-afk#61).
+        #
+        #   poll 2: afk_end = NOW + 5s − 2s = NOW + 3s; not-afk event at
+        #           NOW + 3s + 1ms.
+        #   poll 3: idle 6.9995s → last_input = NOW + 10s − 6.9995s
+        #           = NOW + 3.0005s, i.e. 0.5ms after not_afk_start but
+        #           0.5ms before the not-afk event.
+        calls = self.run_loop([(200.0, False), (2.0, False), (6.9995, False)])
+
+        self.assertEqual(
+            [c.args[0] for c in calls], [False, True, True, False, False]
+        )
+        not_afk_event_ts = calls[3].kwargs["timestamp"]
+        self.assertEqual(not_afk_event_ts, NOW + timedelta(seconds=3, milliseconds=1))
+        self.assertGreaterEqual(
+            calls[4].kwargs["timestamp"],
+            not_afk_event_ts,
+            "Steady-state not-afk heartbeat predates the not-afk event"
+            " — would be stored as a same-timestamp duplicate (#61)",
+        )
+
+    def test_become_afk_after_return_without_new_input_stays_ordered(self):
+        # Return from AFK with a single input, then no further input until the
+        # timeout. last_input still equals afk_end, 1ms before the not-afk
+        # event, so the not-afk closing ping of the next AFK transition would
+        # fail heartbeat_merge and be stored as a 0-duration duplicate
+        # (aw-watcher-afk#61, seen live under Xvfb after #91).
+        #
+        #   poll 1: 200s idle → AFK
+        #   poll 2: 2s idle → not-afk event at NOW + 3s + 1ms
+        #   poll 3: 183s idle (≥ timeout) → becomes AFK again
+        calls = self.run_loop([(200.0, False), (2.0, False), (183.0, False)])
+
+        self.assertEqual(
+            [c.args[0] for c in calls], [False, True, True, False, False, True]
+        )
+        not_afk_event_ts = calls[3].kwargs["timestamp"]
+        self.assertEqual(not_afk_event_ts, NOW + timedelta(seconds=3, milliseconds=1))
+        self.assertGreaterEqual(
+            calls[4].kwargs["timestamp"],
+            not_afk_event_ts,
+            "not-afk closing ping predates the not-afk event (#61)",
+        )
+        self.assertGreater(calls[5].kwargs["timestamp"], calls[4].kwargs["timestamp"])
 
 
 if __name__ == "__main__":

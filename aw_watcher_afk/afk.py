@@ -65,9 +65,8 @@ class AFKWatcher:
     def run(self):
         logger.info("aw-watcher-afk started")
 
-        # Initialization
-        self.client.wait_for_start()
-
+        # Register before connecting: the queue creates the bucket and retries
+        # delivery even if the server is still starting.
         eventtype = "afkstatus"
         self.client.create_bucket(self.bucketname, eventtype, queued=True)
 
@@ -79,6 +78,10 @@ class AFKWatcher:
         afk = False
         # When the current AFK period started (set on each transition to AFK)
         afk_start: Optional[datetime] = None
+        # When the current not-afk period started (set on each transition out
+        # of AFK). After an unlock without HID input this is later than
+        # last_input, which still predates the lock.
+        not_afk_start: Optional[datetime] = None
         while True:
             try:
                 if system in ["Darwin", "Linux"] and os.getppid() != self._initial_ppid:
@@ -102,6 +105,15 @@ class AFKWatcher:
                     continue
                 locked = is_screen_locked()
                 last_input = now - timedelta(seconds=seconds_since_input)
+                # An event starting before the not-afk event it follows cannot
+                # merge into it and is stored separately (see aw-watcher-afk#61).
+                # After an unlock without HID input, last_input still predates
+                # the not-afk period, so anchor on that period's start instead.
+                # The not-afk event itself starts at not_afk_start + 1ms, so
+                # clamp to that: the closing ping when becoming AFK again would
+                # otherwise land 1ms early and be stored as a duplicate.
+                if not_afk_start is not None and last_input < not_afk_start + td1ms:
+                    last_input = not_afk_start + td1ms
                 logger.debug(f"Seconds since last input: {seconds_since_input}")
                 logger.debug(f"Screen locked: {locked}")
 
@@ -111,11 +123,21 @@ class AFKWatcher:
                 # If no longer AFK
                 if afk and not locked and seconds_since_input < self.settings.timeout:
                     logger.info("No longer AFK")
+                    # If the last input predates the AFK period (unlock without
+                    # HID input, e.g. face/fingerprint unlock), end it at unlock
+                    # detection: events starting before the AFK event would be
+                    # stored out of order (see aw-watcher-afk#61).
+                    afk_end = (
+                        now
+                        if afk_start is not None and last_input <= afk_start
+                        else last_input
+                    )
                     afk_start = None
-                    self.ping(afk, timestamp=last_input)
+                    not_afk_start = afk_end
+                    self.ping(afk, timestamp=afk_end)
                     afk = False
                     # ping with timestamp+1ms with the next event (to ensure the latest event gets retrieved by get_event)
-                    self.ping(afk, timestamp=last_input + td1ms)
+                    self.ping(afk, timestamp=afk_end + td1ms)
                 # If becomes AFK
                 elif not afk and (
                     seconds_since_input >= self.settings.timeout or locked
@@ -128,7 +150,10 @@ class AFKWatcher:
                         locked and seconds_since_input < self.settings.timeout
                     )
                     afk_start = now if lock_triggered else last_input
-                    afk_duration = 0.0 if lock_triggered else seconds_since_input
+                    not_afk_start = None
+                    afk_duration = (
+                        0.0 if lock_triggered else (now - afk_start).total_seconds()
+                    )
                     self.ping(afk, timestamp=afk_start)
                     afk = True
                     # ping with timestamp+1ms with the next event (to ensure the latest event gets retrieved by get_event)
@@ -149,6 +174,9 @@ class AFKWatcher:
                             duration=(now - start).total_seconds(),
                         )
                     else:
+                        # last_input is already clamped to not_afk_start + 1ms
+                        # above, so this heartbeat can't predate the not-afk
+                        # event it extends (see aw-watcher-afk#61).
                         self.ping(afk, timestamp=last_input)
 
                 sleep(self.settings.poll_time)
