@@ -79,6 +79,11 @@ class HeartbeatFailureTests(unittest.TestCase):
 
 
 class WindowsIdleTimeTests(unittest.TestCase):
+    def setUp(self):
+        patcher = patch.object(windows, "_latest_input_tick", None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def idle(self, tick, last_input):
         with patch.object(windows, "_getTickCount64", return_value=tick):
             with patch.object(windows, "_getLastInputTick", return_value=last_input):
@@ -115,6 +120,19 @@ class WindowsIdleTimeTests(unittest.TestCase):
         self.assertAlmostEqual(
             self.idle(last_input + idle_ms, last_input), idle_ms / 1000
         )
+
+    def test_last_input_going_back_does_not_undo_seen_input(self):
+        # Input at tick 1_000_000, then a sample that claims the last input was
+        # long before it (dwTime is not guaranteed to be incremental).
+        self.assertEqual(self.idle(1_001_000, 1_000_000), 1.0)
+        self.assertEqual(self.idle(1_006_000, 5_000), 6.0)
+        # Idle time keeps growing from the input we saw, and new input resets it.
+        self.assertEqual(self.idle(1_300_000, 5_000), 300.0)
+        self.assertEqual(self.idle(1_305_000, 1_304_000), 1.0)
+
+    def test_last_input_going_back_across_wraparound(self):
+        self.assertEqual(self.idle(2**32 + 2000, 1000), 1.0)
+        self.assertEqual(self.idle(2**32 + 7000, 2**32 - 500_000), 6.0)
 
     def test_last_input_read_before_tick(self):
         calls = []
