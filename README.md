@@ -47,8 +47,9 @@ After about 60 seconds without input the watcher asks, at most every 15 seconds:
 | **macOS** | the app in front keeps the display on | a program uses the microphone (macOS 14.2 or later) |
 | **Linux** | an app keeps the screen on (GNOME, Cinnamon, MATE, KDE) | a program records from a microphone (`pactl`) |
 
-- Locking the screen always goes AFK (on Linux within 30 seconds, and only if
-  the desktop reports the lock to systemd-logind).
+- Locking the screen always goes AFK (on Linux within 30 seconds, for desktops
+  that report the lock to systemd-logind, and for the lockers of Cinnamon, Xfce
+  and MATE, which the watcher asks itself).
 - Playing only sound, such as music, does not count.
 - When the video or call ends, you become AFK from that moment, not from your
   last input. Events already stored are not changed.
@@ -61,4 +62,5 @@ time (such as "caffeine" tools or some noise filters) make you count as present
 until you lock the screen. On Windows and Linux the video may be behind another
 window. On Linux, players that only ask the X server (such as mpv) are not seen,
 and some Firefox versions (153, for one) also keep the screen on for sound in
-the visible tab.
+the visible tab. In Firefox, a muted clip that plays by itself on an open page
+(an ad, a preview) also counts, however small, if it has a sound track.
