@@ -21,6 +21,29 @@ system-wide it can be installed with `pip install .`, but that has the issue
 that it might not get the exact version of the dependencies due to not reading
 the poetry.lock file.
 
+## Windows screen lock detection
+
+On Windows, the watcher treats an input desktop other than `Default` (normally
+`Winlogon` while locked), or access denied when reading it, as locked. This uses
+only read access to the current session's input desktop, without switching
+desktops or changing input handling. The existing AFK loop then reports AFK at
+lock detection even if a controller or other device keeps resetting idle time.
+
+A UAC prompt **on the secure desktop counts as locked/AFK** for its duration.
+If secure-desktop prompting is disabled and UAC stays on `Default`, the prompt
+alone does not trigger AFK. Other desktop-query errors fall back to ordinary
+idle-time detection; an empty desktop name does not assert a lock either.
+
+To validate on Windows, run `python -u aw_watcher_afk/windows.py > lock-check.txt`
+from a source checkout. Each second it writes idle seconds and the lock boolean.
+Check that normal activity prints `False`, Win+L prints `True`, and unlocking
+returns to `False`. Repeat **inside an RDP session**, locking/unlocking that
+session rather than the client machine, and check a secure-desktop UAC prompt.
+Also check the watcher's AFK timeline with idle below the timeout: lock should
+start AFK at the next poll, input while locked must not clear AFK, and unlock
+with fresh input should return to not-AFK. Stubbed API tests do not replace this
+interactive console/RDP validation.
+
 ## Windows unexpected input diagnostic
 
 For controller-related or unexplained Windows activity, see the
