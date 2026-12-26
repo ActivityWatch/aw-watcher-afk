@@ -148,6 +148,7 @@ _NO_SESSION = ("No session", "does not belong to any known session")
 _LOCKERS_WITHOUT_HINT = {
     "X-CINNAMON": "org.cinnamon.ScreenSaver",
     "XFCE": "org.xfce.ScreenSaver",
+    "MATE": "org.mate.ScreenSaver",
 }
 
 
@@ -236,8 +237,8 @@ def _query_screen_locked() -> bool:
 
     Reads the session's ``LockedHint`` property, which desktop environments
     and lockers set via logind when the screen locks (GNOME, KDE Plasma, and
-    others). Cinnamon's and Xfce's lockers don't, so there the locker itself is
-    asked too. Others that don't set it (e.g. plain i3lock) are not detected.
+    others). Cinnamon's, Xfce's and MATE's lockers don't, so there the locker
+    itself is asked too. Others that don't set it (e.g. plain i3lock) are not detected.
 
     Uses ``$XDG_SESSION_ID`` if set, else logind's ``auto`` session (the
     caller's session, or the user's display session). If that session can't be
@@ -321,7 +322,7 @@ def _query_screen_locked() -> bool:
         return _after_failed_query()
     locked = result.stdout.strip() == "yes" or _locker_is_active()
     if locked is None:
-        # The locker is the only lock signal on Cinnamon and Xfce; a failed
+        # The locker is the only lock signal on these desktops; a failed
         # question to it is a failed query, not a confirmed unlock.
         return _after_failed_query()
     _failing_since = None

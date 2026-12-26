@@ -388,10 +388,11 @@ class LockersWithoutHintTests(unittest.TestCase):
         ) as run:
             return unix.is_screen_locked(), run
 
-    def test_cinnamon_and_xfce_are_asked_themselves(self):
+    def test_cinnamon_xfce_and_mate_are_asked_themselves(self):
         for desktop, name, path in [
             ("X-Cinnamon", "org.cinnamon.ScreenSaver", "/org/cinnamon/ScreenSaver"),
             ("XFCE", "org.xfce.ScreenSaver", "/org/xfce/ScreenSaver"),
+            ("MATE", "org.mate.ScreenSaver", "/org/mate/ScreenSaver"),
         ]:
             locked, run = self._ask(desktop, completed("no\n"), completed("b true\n"))
             self.assertTrue(locked)
