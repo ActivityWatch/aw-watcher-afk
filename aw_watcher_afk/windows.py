@@ -1,13 +1,23 @@
 import ctypes
+import logging
 import time
 from ctypes import POINTER, Structure, c_ulonglong
-from ctypes.wintypes import BOOL, DWORD, UINT
+from ctypes.wintypes import BOOL, DWORD, HANDLE, LPVOID, UINT
+from typing import Optional
 
 ULONGLONG = c_ulonglong
 
 # How far dwTime may lead the sampled tick and still count as fresh input.
 # The observed lead is one ~15.6 ms timer tick; a minute leaves ample margin.
 _MAX_INPUT_AHEAD_MS = 60_000
+
+# Tick of the most recent input seen so far, on the GetTickCount64 scale.
+_latest_input_tick: Optional[int] = None
+
+logger = logging.getLogger(__name__)
+
+# Set after the first failed lock check, so a lasting failure logs only once.
+_lock_check_failed = False
 
 
 class LastInputInfo(Structure):
@@ -35,11 +45,65 @@ def _getTickCount64() -> int:
 
 
 def is_screen_locked() -> bool:
-    # TODO: Windows implementation (e.g. WTSQuerySessionInformation)
-    return False
+    """Treat a non-Default input desktop (including secure UAC) as locked.
+
+    Any error answers 'not locked', so ordinary idle detection stays in charge:
+    afk.py does not catch errors from this call, and one would end the watcher.
+    """
+    global _lock_check_failed
+    try:
+        return _input_desktop_is_locked()
+    except Exception:
+        if not _lock_check_failed:
+            _lock_check_failed = True
+            logger.exception("Screen lock check failed; treating screen as unlocked")
+        return False
+
+
+def _input_desktop_is_locked() -> bool:
+    # use_last_error preserves the failing call's error for ctypes.get_last_error.
+    user32 = ctypes.WinDLL("user32", use_last_error=True)  # type: ignore[attr-defined]
+    user32.OpenInputDesktop.argtypes = [DWORD, BOOL, DWORD]
+    user32.OpenInputDesktop.restype = HANDLE
+    user32.GetUserObjectInformationW.argtypes = [
+        HANDLE,
+        ctypes.c_int,
+        LPVOID,
+        DWORD,
+        POINTER(DWORD),
+    ]
+    user32.GetUserObjectInformationW.restype = BOOL
+    user32.CloseDesktop.argtypes = [HANDLE]
+    user32.CloseDesktop.restype = BOOL
+
+    # DESKTOP_READOBJECTS only; never switch or attach this thread to a desktop.
+    desktop = user32.OpenInputDesktop(0, False, 0x0001)
+    if not desktop:
+        return ctypes.get_last_error() == 5  # type: ignore[attr-defined]  # ERROR_ACCESS_DENIED
+    try:
+        # UOI_NAME reports its required buffer size in bytes, including the NUL.
+        needed = DWORD()
+        user32.GetUserObjectInformationW(desktop, 2, None, 0, ctypes.byref(needed))
+        error = ctypes.get_last_error()  # type: ignore[attr-defined]
+        if error != 122 or not needed.value:  # ERROR_INSUFFICIENT_BUFFER
+            return error == 5
+        name = ctypes.create_unicode_buffer(
+            needed.value // ctypes.sizeof(ctypes.c_wchar)
+        )
+        if not user32.GetUserObjectInformationW(
+            desktop, 2, name, ctypes.sizeof(name), ctypes.byref(needed)
+        ):
+            # Access can change while locking. Other errors leave ordinary idle
+            # detection in charge, rather than crashing the heartbeat loop.
+            return ctypes.get_last_error() == 5  # type: ignore[attr-defined]
+        return bool(name.value) and name.value.casefold() != "default"
+    finally:
+        user32.CloseDesktop(desktop)
 
 
 def seconds_since_last_input() -> float:
+    global _latest_input_tick
+
     # Read the last-input tick before the current tick, so input arriving
     # between the two reads can't put dwTime ahead of the sampled tick.
     last_input_tick = _getLastInputTick()  # 32-bit DWORD from GetLastInputInfo
@@ -56,9 +120,18 @@ def seconds_since_last_input() -> float:
     # real. dwTime is 32 bits, so idle times within the margin of 2^32 ms are
     # indistinguishable from input ahead of the tick anyway.
     if 0x100000000 - diff_ms <= _MAX_INPUT_AHEAD_MS:
-        return 0.0
+        diff_ms = 0
 
-    return diff_ms / 1000
+    # dwTime can also go back: it "is not guaranteed to be incremental", for one
+    # because programs that send input (SendInput) may supply their own time.
+    # Input we have already seen did happen, so never report a longer idle time
+    # than that allows. Otherwise a single such sample would turn the whole
+    # not-afk period before it into AFK (see aw-watcher-afk#61).
+    last_input_tick_64 = tick_count - diff_ms
+    if _latest_input_tick is None or last_input_tick_64 > _latest_input_tick:
+        _latest_input_tick = last_input_tick_64
+
+    return (tick_count - _latest_input_tick) / 1000
 
 
 if __name__ == "__main__":

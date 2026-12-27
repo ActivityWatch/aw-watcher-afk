@@ -5,11 +5,13 @@ import socket
 import tempfile
 import threading
 import unittest
+from itertools import groupby
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import requests
+from aw_core.models import Event
 
 from aw_watcher_afk.afk import AFKWatcher
 
@@ -163,8 +165,21 @@ class OfflineStartupTests(unittest.TestCase):
         self.assertEqual(self.errors, [])
         # disconnect() constructs a new queue from the same SQLite files.
         reopened = self.watcher.client.request_queue._persistqueue
-        self.assertEqual(reopened.qsize(), queued)
-        self.assertEqual(reopened.get(block=False).data["data"], {"status": "not-afk"})
+        self.assertGreaterEqual(reopened.qsize(), queued)
+        saved = [
+            Event(**reopened.get(block=False).data) for _ in range(reopened.qsize())
+        ]
+        # The return from AFK is still in memory at shutdown. aw-client drops it,
+        # or saves it as well (ActivityWatch/aw-client#141).
+        self.assertIn(
+            [status for status, _ in groupby(e.data["status"] for e in saved)],
+            (["not-afk", "afk"], ["not-afk", "afk", "not-afk"]),
+        )
+        # All 20 s away are saved, in two heartbeats or, since
+        # ActivityWatch/aw-client#127, in one.
+        afk = [e for e in saved if e.data["status"] == "afk"]
+        away = max(e.timestamp + e.duration for e in afk) - afk[0].timestamp
+        self.assertGreaterEqual(away.total_seconds(), 20)
 
 
 if __name__ == "__main__":
