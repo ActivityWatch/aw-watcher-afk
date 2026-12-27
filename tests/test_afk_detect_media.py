@@ -65,7 +65,10 @@ class InhibitorTests(unittest.TestCase):
             path = command[command.index("call") + 2]
             for key in ((path, method), method):
                 if key in answers:
-                    out = json.dumps({"type": "?", "data": [answers[key]]})
+                    answer = answers[key]
+                    if callable(answer):
+                        answer = answer(int(command[-1]))
+                    out = json.dumps({"type": "?", "data": [answer]})
                     return SimpleNamespace(returncode=0, stdout=out)
             return SimpleNamespace(returncode=1, stdout="")
 
@@ -91,13 +94,25 @@ class InhibitorTests(unittest.TestCase):
         self.assertIs(self._ask({"GetInhibitors": ["/gone"]}), False)
 
     def test_kde(self):
-        def kde(screen, requests):
-            return self._ask({"HasInhibition": screen, "ListInhibitions": requests})
+        logout, screen = 1, 4
 
-        self.assertIs(kde(True, [["vlc", "Playing"]]), True)
-        self.assertIs(kde(False, [["vlc", "Playing"]]), False)
-        # A session in the background: "yes", though nobody asked.
-        self.assertIs(kde(True, []), False)
+        def kde(*held, foreground=True):
+            """PowerDevil's HasInhibition (5.27 to 6.5): for a session in the
+            background it repeats the question instead of looking at requests."""
+
+            def has_inhibition(asked):
+                return bool(asked & sum(held)) if foreground else bool(asked)
+
+            return self._ask({"HasInhibition": has_inhibition})
+
+        self.assertIs(kde(), False)
+        self.assertIs(kde(screen), True)
+        self.assertIs(kde(logout), False)
+        self.assertIs(kde(logout, screen), True)
+        # Another user is in front: nobody watches, whatever is requested here.
+        self.assertIs(kde(foreground=False), False)
+        self.assertIs(kde(logout, foreground=False), False)
+        self.assertIs(kde(screen, foreground=False), False)
 
     def test_unknown_without_a_known_desktop(self):
         self.assertIsNone(self._ask({}))
