@@ -82,10 +82,45 @@ def test_unix_reinitializes_dead_listeners(MockGamepad, MockMouse, MockKeyboard)
 
     unix.seconds_since_last_input()
 
-    # Listeners should have been restarted (new instances created)
+    # Only the dead keyboard listener is restarted; the healthy mouse listener
+    # keeps its buffered events. No gamepad reader is running, so recovery also
+    # rescans for a controller connected since the last scan.
     assert MockKeyboard.call_count == 2
-    assert MockMouse.call_count == 2
+    assert MockMouse.call_count == 1
     assert MockGamepad.call_count == 2
+
+
+@patch("aw_watcher_afk.unix.KeyboardListener")
+@patch("aw_watcher_afk.unix.MouseListener")
+@patch("aw_watcher_afk.unix.GamepadListener")
+def test_unix_does_not_stop_dead_listeners(MockGamepad, MockMouse, MockKeyboard):
+    """A dead listener is replaced without calling its stop()."""
+    from aw_watcher_afk.unix import LastInputUnix
+
+    old_kb, new_kb = MagicMock(), MagicMock()
+    MockKeyboard.side_effect = [old_kb, new_kb]
+    mouse = MockMouse.return_value
+    gamepad = MockGamepad.return_value
+    for listener in (old_kb, new_kb, mouse):
+        listener.is_alive.return_value = True
+        listener.has_new_event.return_value = False
+    gamepad.is_alive.return_value = False
+    gamepad.needs_restart.return_value = False
+    gamepad.has_new_event.return_value = False
+
+    unix = LastInputUnix()
+    unix.seconds_since_last_input()
+
+    old_kb.is_alive.return_value = False
+    old_kb.stop.side_effect = RuntimeError("X connection is gone")
+
+    unix.seconds_since_last_input()
+
+    old_kb.stop.assert_not_called()
+    gamepad.stop.assert_not_called()
+    mouse.stop.assert_not_called()
+    assert unix.keyboardListener is new_kb
+    new_kb.start.assert_called_once()
 
 
 # ---------------------------------------------------------------------------
@@ -272,8 +307,9 @@ def test_gamepad_needs_restart_false_after_stop():
 @patch("aw_watcher_afk.unix.GamepadListener")
 def test_unix_restarts_when_only_gamepad_dies(MockGamepad, MockMouse, MockKeyboard):
     """If the gamepad listener dies but mouse/keyboard are still alive, the
-    listeners should still be reinitialized so a reconnected gamepad starts
-    being tracked again (regression for the original bug)."""
+    gamepad listener should still be reinitialized so a reconnected gamepad
+    starts being tracked again (regression for the original bug). The healthy
+    mouse/keyboard listeners are left running so their buffered input is kept."""
     from aw_watcher_afk.unix import LastInputUnix
 
     mock_kb = MockKeyboard.return_value
@@ -299,9 +335,9 @@ def test_unix_restarts_when_only_gamepad_dies(MockGamepad, MockMouse, MockKeyboa
 
     unix.seconds_since_last_input()
 
-    # All listeners should have been recreated
-    assert MockKeyboard.call_count == 2
-    assert MockMouse.call_count == 2
+    # Only the gamepad listener is recreated
+    assert MockKeyboard.call_count == 1
+    assert MockMouse.call_count == 1
     assert MockGamepad.call_count == 2
 
 

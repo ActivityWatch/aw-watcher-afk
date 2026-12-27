@@ -7,6 +7,7 @@ NOTE: Logging usage should be commented out before committed, for performance re
 """
 
 import logging
+import sys
 import threading
 import time
 from abc import ABCMeta, abstractmethod
@@ -15,6 +16,20 @@ from typing import Dict, Any, List
 
 logger = logging.getLogger(__name__)
 # logger.setLevel(logging.DEBUG)
+
+
+def _prepare_pynput() -> None:
+    """Run before the first pynput import, which opens an X connection.
+
+    On X11 platforms this lets python-xlib accept the Xauthority records Mutter
+    writes for Xwayland (see xauth.py). aw-watcher-input reuses these listeners,
+    so the hook lives here rather than in the AFK watcher's own startup.
+    """
+    if sys.platform in ("darwin", "win32"):
+        return
+    from . import xauth
+
+    xauth.install()
 
 
 class EventFactory(metaclass=ABCMeta):
@@ -84,6 +99,7 @@ class KeyboardListener(EventFactory):
         self._held_keys_lock = threading.Lock()
 
     def start(self):
+        _prepare_pynput()
         from pynput import keyboard
 
         listener_type = keyboard.Listener
@@ -171,6 +187,7 @@ class MouseListener(EventFactory):
         )
 
     def start(self):
+        _prepare_pynput()
         from pynput import mouse
 
         self._listener = mouse.Listener(
