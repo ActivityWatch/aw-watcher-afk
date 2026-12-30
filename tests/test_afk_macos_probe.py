@@ -1,5 +1,6 @@
 import platform
 import unittest
+from unittest.mock import patch
 
 
 @unittest.skipUnless(platform.system() == "Darwin", "macOS-only native bindings")
@@ -27,14 +28,15 @@ class MacOSProbeTests(unittest.TestCase):
         self.assertEqual(table[os.getpid()].uid, os.getuid())
 
     def test_probe_returns_a_bool_or_fails_loudly(self):
-        from aw_watcher_afk.macos import frontmost_app_keeps_display_awake
+        from aw_watcher_afk import macos
 
         from AppKit import NSWorkspace
 
         if NSWorkspace.sharedWorkspace().frontmostApplication() is None:
             self.skipTest("No frontmost application in this macOS session")
         # Do not swallow AttributeError from a broken native binding.
-        self.assertIsInstance(frontmost_app_keeps_display_awake(), bool)
+        with patch.object(macos, "_on_console", return_value=True):
+            self.assertIsInstance(macos.frontmost_app_keeps_display_awake(), bool)
 
     def test_copy_output_is_marked_cfretained(self):
         from aw_watcher_afk.macos import _assertions_function

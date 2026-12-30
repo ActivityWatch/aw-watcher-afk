@@ -212,6 +212,20 @@ class MacOSMicrophoneTests(unittest.TestCase):
         ), patch.object(macos, "_on_console", return_value=False):
             self.assertIs(macos.is_microphone_in_use(), False)
 
+    def test_video_in_a_session_behind_another_user_does_not_count(self):
+        from aw_watcher_afk import macos
+
+        video = {5: [{"AssertType": "PreventUserIdleDisplaySleep", "AssertLevel": 255}]}
+        table = {5: macos.ProcessInfo(1, "firefox", 501)}
+        with patch.object(
+            macos, "_assertions_by_pid", return_value=video
+        ), patch.object(macos, "_foreground_pid", return_value=5), patch.object(
+            macos, "_process_table", return_value=table
+        ):
+            for on_console in (True, False):
+                with patch.object(macos, "_on_console", return_value=on_console):
+                    self.assertIs(macos.frontmost_app_keeps_display_awake(), on_console)
+
 
 if __name__ == "__main__":
     unittest.main()

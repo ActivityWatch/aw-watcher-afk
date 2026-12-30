@@ -113,6 +113,10 @@ def frontmost_app_keeps_display_awake() -> bool:
 
     Raises on any API failure; the caller falls back to ordinary idle detection.
     """
+    # The assertions are system-wide. With fast user switching, a video left
+    # playing in a session behind another one doesn't count.
+    if not _on_console():
+        return False
     return foreground_holds_display_assertion(
         _assertions_by_pid(), _foreground_pid(), _process_table()
     )
