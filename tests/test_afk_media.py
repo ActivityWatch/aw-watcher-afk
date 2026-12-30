@@ -178,12 +178,17 @@ class ScriptedMedia:
 
 class MediaLoopTests(unittest.TestCase):
     def run_loop(
-        self, samples, datetime_class=SteppingDatetime, media=None, slept=lambda: 0
+        self,
+        samples,
+        datetime_class=SteppingDatetime,
+        media=None,
+        slept=lambda: 0,
+        timeout=TIMEOUT,
     ):
         """samples: (seconds_since_input, locked, media_active) per poll."""
         SteppingDatetime.calls = 0
         watcher = object.__new__(AFKWatcher)
-        watcher.settings = SimpleNamespace(timeout=TIMEOUT, poll_time=POLL_TIME)
+        watcher.settings = SimpleNamespace(timeout=timeout, poll_time=POLL_TIME)
         watcher._initial_ppid = os.getppid()
         watcher.media = (
             ScriptedMedia(s[2] for s in samples if not s[1]) if media is None else media
@@ -356,6 +361,25 @@ class MediaLoopTests(unittest.TestCase):
         self.assertTrue(calls[-1].args[0])
         self.assertEqual(calls[-1].kwargs["timestamp"], self.at(1) + MS)
         self.assertEqual(calls[-1].kwargs["duration"], 8 * 3600 + POLL_TIME)
+
+    def test_a_timeout_as_short_as_the_poll_is_not_taken_for_sleep(self):
+        # Polls are always a little further apart than poll_time.
+        def late():
+            return 0.01 * SteppingDatetime.calls
+
+        class LateDatetime(SteppingDatetime):
+            @classmethod
+            def now(cls, tz=None):
+                now = SteppingDatetime.now(tz)
+                return now + timedelta(seconds=late())
+
+        calls = self.run_loop(
+            [(100.0 + POLL_TIME * i, False, True) for i in range(4)],
+            datetime_class=LateDatetime,
+            slept=late,
+            timeout=POLL_TIME,
+        )
+        self.assertTrue(all(not c.args[0] for c in calls))
 
     def test_playback_after_wake_does_not_erase_sleep(self):
         class WakeDatetime(SteppingDatetime):

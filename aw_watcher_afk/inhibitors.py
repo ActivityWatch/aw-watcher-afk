@@ -21,7 +21,6 @@ _QUERY_TIMEOUT = 2.0
 _GNOME_IDLE = 8
 # PowerDevil's PolicyAgent: 4 is ChangeScreenSettings (the screen stays on).
 _KDE_SCREEN = 4
-_KDE_UNUSED = 8  # no such policy
 
 _GNOME = ("org.gnome.SessionManager", "/org/gnome/SessionManager")
 _KDE = (
@@ -66,18 +65,15 @@ def _gnome_keeps_screen_on() -> bool:
 
 
 def _kde_keeps_screen_on() -> bool:
-    def has_inhibition(policy: int) -> bool:
-        return bool(_call(*_KDE, _KDE[0], "HasInhibition", "u", str(policy)))
-
-    # For a session in the background (another user is in front) PowerDevil says
-    # "yes" to any question, so ask for something that nobody can request too.
-    return has_inhibition(_KDE_SCREEN) and not has_inhibition(_KDE_UNUSED)
+    return bool(_call(*_KDE, _KDE[0], "HasInhibition", "u", str(_KDE_SCREEN)))
 
 
 def app_keeps_screen_on() -> Optional[bool]:
     """True while an app keeps the screen on.
 
     None if neither kind of desktop answers (e.g. a bare window manager).
+    Not to be asked for a session in the background: the requests stay listed,
+    and PowerDevil may say "yes" there without any.
     """
     for desktop in (_gnome_keeps_screen_on, _kde_keeps_screen_on):
         try:

@@ -98,23 +98,13 @@ class InhibitorTests(unittest.TestCase):
     def test_kde(self):
         logout, screen = 1, 4
 
-        def kde(*held, foreground=True):
-            """PowerDevil's HasInhibition (5.27 to 6.5): for a session in the
-            background it repeats the question instead of looking at requests."""
-
-            def has_inhibition(asked):
-                return bool(asked & sum(held)) if foreground else bool(asked)
-
-            return self._ask({"HasInhibition": has_inhibition})
+        def kde(*held):
+            return self._ask({"HasInhibition": lambda asked: bool(asked & sum(held))})
 
         self.assertIs(kde(), False)
         self.assertIs(kde(screen), True)
         self.assertIs(kde(logout), False)
         self.assertIs(kde(logout, screen), True)
-        # Another user is in front: nobody watches, whatever is requested here.
-        self.assertIs(kde(foreground=False), False)
-        self.assertIs(kde(logout, foreground=False), False)
-        self.assertIs(kde(screen, foreground=False), False)
 
     def test_unknown_without_a_known_desktop(self):
         self.assertIsNone(self._ask({}))
@@ -181,7 +171,6 @@ class MacOSMicrophoneTests(unittest.TestCase):
             self.assertIsInstance(pids, list)
             # The two properties the answer is made of can really be read.
             processes = macos._audio_uint32s(1, b"prs#")
-            self.assertTrue(processes)
             read = []
             for process in processes:
                 try:
@@ -190,7 +179,8 @@ class MacOSMicrophoneTests(unittest.TestCase):
                     read.append((running, pid))
                 except OSError:
                     pass  # ended since it was listed
-            self.assertTrue(read)
+            if not read:
+                self.skipTest("no program uses audio on this machine")
             self.assertTrue(all(r in (0, 1) and pid > 0 for r, pid in read))
         self.assertIn(macos.is_microphone_in_use(), (True, False, None))
 

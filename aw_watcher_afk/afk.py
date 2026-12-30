@@ -130,7 +130,7 @@ class AFKWatcher:
                             media_sleep_seconds += missing
                             resumed_after_gap = True
                             self.media.reset()
-                        elif elapsed > self.settings.timeout:
+                        elif elapsed > self.settings.timeout + self.settings.poll_time:
                             # On Windows it runs on during sleep, so the age is
                             # already right.
                             resumed_after_gap = True
