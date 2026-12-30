@@ -67,6 +67,11 @@ def _has_non_monitor_stream(output: str, devices: str = "") -> Optional[bool]:
     return False
 
 
+# How PulseAudio and PipeWire mark the stream behind a level meter: an open volume
+# mixer or sound settings window has one on every microphone.
+_LEVEL_METER = frozenset({"Resample method: peaks", 'resample.peaks = "true"'})
+
+
 def _active_stream_targets(output: str, devices: str, kind: str) -> Optional[bool]:
     """Filter verbose stream rows by Corked before resolving device indices.
 
@@ -83,13 +88,16 @@ def _active_stream_targets(output: str, devices: str, kind: str) -> Optional[boo
             continue
         device = None
         corked = None
+        meter = False
         for line in block.splitlines():
             line = line.strip()
-            if line.startswith(device_field):
+            if line in _LEVEL_METER:
+                meter = True
+            elif line.startswith(device_field):
                 device = line.split(":", 1)[1].strip()
             elif line.startswith("Corked:"):
                 corked = line.split(":", 1)[1].strip()
-        if corked == "yes":
+        if corked == "yes" or meter:
             continue
         if corked != "no" or not device or not device.isdecimal():
             unknown = True

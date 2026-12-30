@@ -114,6 +114,22 @@ class DetectorTests(unittest.TestCase):
         )
         self.assertEqual(run.call_args.kwargs["env"]["LC_ALL"], "C")
 
+    def test_the_level_meter_of_a_volume_mixer_is_no_call(self):
+        detector = AudioActivityDetector(pactl="/usr/bin/pactl")
+        for meter in (
+            ACTIVE_MIC + "\tResample method: peaks\n",  # PulseAudio
+            ACTIVE_MIC + '\tProperties:\n\t\tresample.peaks = "true"\n',  # PipeWire
+        ):
+            with patch(
+                "aw_watcher_afk.audio._run_pactl", side_effect=[meter, DEVICES]
+            ):
+                self.assertIs(detector.is_microphone_in_use(), False)
+            with patch(
+                "aw_watcher_afk.audio._run_pactl",
+                side_effect=[meter + ACTIVE_MIC, DEVICES],
+            ):
+                self.assertIs(detector.is_microphone_in_use(), True)
+
     def test_mixed_corked_and_active_streams(self):
         detector = AudioActivityDetector(pactl="/usr/bin/pactl")
         with patch(
