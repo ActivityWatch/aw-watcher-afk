@@ -153,9 +153,6 @@ class WindowsTests(unittest.TestCase):
             self.assertIs(used(now - 10, now), False)
             # Cut off by a power loss, a year ago.
             self.assertIs(used(now - 365 * 86400 * 10_000_000, 0), False)
-            # The clock is set two days forward during the call.
-            with patch.object(windows.time, "time", return_value=time.time() + 172_800):
-                self.assertIs(used(now, 0), True)
         finally:
             for key in (app, root + r"\NonPackaged", root):
                 winreg.DeleteKey(winreg.HKEY_CURRENT_USER, key)

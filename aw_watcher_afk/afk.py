@@ -104,6 +104,8 @@ class AFKWatcher:
                     break
 
                 now = datetime.now(timezone.utc)
+                # Read both clocks together: the checks below can take seconds.
+                media_tick = monotonic()
                 try:
                     seconds_since_input = seconds_since_last_input()
                 except OSError:
@@ -117,7 +119,6 @@ class AFKWatcher:
                     continue
                 locked = is_screen_locked()
                 if self.media is not None:
-                    media_tick = monotonic()
                     resumed_after_gap = False
                     if media_previous_wall is not None and media_previous_tick is not None:
                         # On macOS and Linux monotonic time stops during sleep. Age retained

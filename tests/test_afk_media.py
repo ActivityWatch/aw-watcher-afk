@@ -184,6 +184,7 @@ class MediaLoopTests(unittest.TestCase):
         media=None,
         slept=lambda: 0,
         timeout=TIMEOUT,
+        during_lock_check=lambda: None,
     ):
         """samples: (seconds_since_input, locked, media_active) per poll."""
         SteppingDatetime.calls = 0
@@ -194,7 +195,12 @@ class MediaLoopTests(unittest.TestCase):
             ScriptedMedia(s[2] for s in samples if not s[1]) if media is None else media
         )
         idle = [s[0] for s in samples] + [KeyboardInterrupt()]
-        locked = [s[1] for s in samples]
+        locked = iter([s[1] for s in samples])
+
+        def is_screen_locked():
+            during_lock_check()
+            return next(locked)
+
         with ExitStack() as stack:
             stack.enter_context(patch("aw_watcher_afk.afk.datetime", datetime_class))
             stack.enter_context(
@@ -209,7 +215,7 @@ class MediaLoopTests(unittest.TestCase):
                 patch("aw_watcher_afk.afk.seconds_since_last_input", side_effect=idle)
             )
             stack.enter_context(
-                patch("aw_watcher_afk.afk.is_screen_locked", side_effect=locked)
+                patch("aw_watcher_afk.afk.is_screen_locked", is_screen_locked)
             )
             stack.enter_context(patch("aw_watcher_afk.afk.sleep"))
             ping = stack.enter_context(patch.object(watcher, "ping"))
@@ -361,6 +367,25 @@ class MediaLoopTests(unittest.TestCase):
         self.assertTrue(calls[-1].args[0])
         self.assertEqual(calls[-1].kwargs["timestamp"], self.at(1) + MS)
         self.assertEqual(calls[-1].kwargs["duration"], 8 * 3600 + POLL_TIME)
+
+    def test_a_slow_lock_check_is_not_taken_for_sleep(self):
+        # logind or the session bus can take seconds to answer.
+        spent = []
+
+        class SlowDatetime(SteppingDatetime):
+            @classmethod
+            def now(cls, tz=None):
+                return SteppingDatetime.now(tz) + timedelta(seconds=sum(spent))
+
+        media = ScriptedMedia([True] * 3)
+        self.run_loop(
+            [(100.0 + POLL_TIME * i, False, True) for i in range(3)],
+            datetime_class=SlowDatetime,
+            media=media,
+            slept=lambda: sum(spent),
+            during_lock_check=lambda: spent.append(0 if spent else 2 * POLL_TIME),
+        )
+        self.assertEqual(media.resets, 0)
 
     def test_a_timeout_as_short_as_the_poll_is_not_taken_for_sleep(self):
         # Polls are always a little further apart than poll_time.

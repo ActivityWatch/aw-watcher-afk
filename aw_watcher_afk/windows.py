@@ -183,19 +183,13 @@ def _microphone_uses(path: str = _MICROPHONE_KEY) -> Iterator[Tuple[int, int]]:
         yield from _microphone_uses(path + "\\" + name)
 
 
-_booted: Optional[int] = None
-
-
 def is_microphone_in_use() -> bool:
     """True while a program records from the microphone."""
-    global _booted
     # FILETIME: 100 ns steps since 1601. A use that began before the computer
     # started was cut off (power loss) and never got its stop time.
     now = int((time.time() + 11_644_473_600) * 10_000_000)
-    # Keep the earliest answer: setting the clock forward must not end a call.
     booted = now - _getTickCount64() * 10_000
-    _booted = booted if _booted is None else min(_booted, booted)
-    return any(stop == 0 and start > _booted for start, stop in _microphone_uses())
+    return any(stop == 0 and start > booted for start, stop in _microphone_uses())
 
 
 MEDIA_PROBES: "Tuple[Probe, ...]" = (app_keeps_display_on, is_microphone_in_use)
