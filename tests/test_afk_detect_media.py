@@ -153,6 +153,9 @@ class WindowsTests(unittest.TestCase):
             self.assertIs(used(now - 10, now), False)
             # Cut off by a power loss, a year ago.
             self.assertIs(used(now - 365 * 86400 * 10_000_000, 0), False)
+            # The clock is set two days forward during the call.
+            with patch.object(windows.time, "time", return_value=time.time() + 172_800):
+                self.assertIs(used(now, 0), True)
         finally:
             for key in (app, root + r"\NonPackaged", root):
                 winreg.DeleteKey(winreg.HKEY_CURRENT_USER, key)
@@ -184,17 +187,25 @@ class MacOSMicrophoneTests(unittest.TestCase):
             self.assertTrue(all(r in (0, 1) and pid > 0 for r, pid in read))
         self.assertIn(macos.is_microphone_in_use(), (True, False, None))
 
-    def test_only_programs_other_than_siri_count(self):
+    def test_only_this_users_programs_other_than_siri_count(self):
+        import os
+
         from aw_watcher_afk import macos
 
         table = {
-            5: macos.ProcessInfo(1, "corespeechd"),
-            6: macos.ProcessInfo(1, "zoom"),
+            5: macos.ProcessInfo(1, "corespeechd", os.getuid()),
+            6: macos.ProcessInfo(1, "zoom", os.getuid()),
+            7: macos.ProcessInfo(1, "zoom", os.getuid() + 1),
         }
         with patch.object(macos, "_process_table", return_value=table), patch.object(
             macos, "_on_console", return_value=True
         ):
-            for pids, expected in (([], False), ([5], False), ([5, 6], True)):
+            for pids, expected in (
+                ([], False),
+                ([5], False),
+                ([5, 6], True),
+                ([5, 7], False),
+            ):
                 with patch.object(macos, "_recording_pids", return_value=pids):
                     self.assertIs(macos.is_microphone_in_use(), expected)
             with patch.object(macos, "_recording_pids", return_value=None):

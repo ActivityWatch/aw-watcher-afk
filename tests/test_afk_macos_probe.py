@@ -24,6 +24,7 @@ class MacOSProbeTests(unittest.TestCase):
 
         table = _process_table()
         self.assertEqual(table[os.getpid()].ppid, os.getppid())
+        self.assertEqual(table[os.getpid()].uid, os.getuid())
 
     def test_probe_returns_a_bool_or_fails_loudly(self):
         from aw_watcher_afk.macos import frontmost_app_keeps_display_awake

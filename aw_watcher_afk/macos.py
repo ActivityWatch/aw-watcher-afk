@@ -93,7 +93,7 @@ def _assertions_by_pid() -> Dict[int, list]:
 
 def _process_table() -> Dict[int, ProcessInfo]:
     out = subprocess.run(
-        ["ps", "-A", "-o", "pid=,ppid=,comm="],
+        ["ps", "-A", "-o", "pid=,ppid=,uid=,comm="],
         capture_output=True,
         text=True,
         timeout=5,
@@ -101,8 +101,9 @@ def _process_table() -> Dict[int, ProcessInfo]:
     ).stdout
     table = {}
     for line in out.splitlines():
-        pid, ppid, comm = line.split(None, 2)
-        table[int(pid)] = ProcessInfo(int(ppid), os.path.basename(comm.strip()))
+        pid, ppid, uid, comm = line.split(None, 3)
+        name = os.path.basename(comm.strip())
+        table[int(pid)] = ProcessInfo(int(ppid), name, int(uid))
     return table
 
 
@@ -191,8 +192,8 @@ _ALWAYS_LISTENING = frozenset({"corespeechd"})
 def is_microphone_in_use() -> Optional[bool]:
     """True while a program records from the microphone. Reads only which
     processes record, so macOS asks for no permission."""
-    # CoreAudio sees every user's programs; those of a user in front of this
-    # session (fast user switching) are not this user's call.
+    # CoreAudio sees every user's programs. With fast user switching, neither a
+    # call in a session behind another one nor another user's call counts.
     if not _on_console():
         return False
     pids = _recording_pids()
@@ -200,7 +201,9 @@ def is_microphone_in_use() -> Optional[bool]:
         return None if pids is None else False
     processes = _process_table()
     return any(
-        pid in processes and processes[pid].name not in _ALWAYS_LISTENING
+        pid in processes
+        and processes[pid].uid == os.getuid()  # type: ignore[attr-defined]
+        and processes[pid].name not in _ALWAYS_LISTENING
         for pid in pids
     )
 

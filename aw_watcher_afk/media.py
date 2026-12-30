@@ -29,11 +29,12 @@ CACHE_SECONDS = 15.0
 
 
 class ProcessInfo:
-    """Parent pid and executable name of one process."""
+    """Parent pid, executable name and owner of one process."""
 
-    def __init__(self, ppid: int, name: str):
+    def __init__(self, ppid: int, name: str, uid: Optional[int] = None):
         self.ppid = ppid
         self.name = name
+        self.uid = uid
 
 
 def _is_enabled_display_assertion(assertion: Mapping) -> bool:
