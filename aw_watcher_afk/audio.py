@@ -104,17 +104,15 @@ def _active_stream_targets(output: str, devices: str, kind: str) -> Optional[boo
 def host_env() -> Dict[str, str]:
     """C locale, and outside the packaged watcher's bundled libraries.
 
-    PyInstaller points LD_LIBRARY_PATH at the bundle and keeps the original
-    value in LD_LIBRARY_PATH_ORIG; a system binary may fail to load with the
-    bundle's libraries, which would read as "microphone not in use".
+    PyInstaller points LD_LIBRARY_PATH at the bundle, and a system binary may
+    fail to load with the bundle's libraries, which would read as "microphone
+    not in use". The value it keeps in LD_LIBRARY_PATH_ORIG is no better: when
+    aw-qt starts the watcher, that is aw-qt's own bundle.
     """
     env = {**os.environ, "LC_ALL": "C"}
     if getattr(sys, "frozen", False):
-        orig = env.pop("LD_LIBRARY_PATH_ORIG", None)
-        if orig is not None:
-            env["LD_LIBRARY_PATH"] = orig
-        else:
-            env.pop("LD_LIBRARY_PATH", None)
+        env.pop("LD_LIBRARY_PATH", None)
+        env.pop("LD_LIBRARY_PATH_ORIG", None)
     return env
 
 

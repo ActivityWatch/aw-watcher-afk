@@ -70,9 +70,11 @@ After about 60 seconds without input the watcher asks, at most every 15 seconds:
 | **macOS** | the app in front keeps the display on | a program uses the microphone (macOS 14.2 or later) |
 | **Linux** | an app keeps the screen on (GNOME, Cinnamon, MATE, KDE) | a program records from a microphone (`pactl`) |
 
-- Locking the screen always goes AFK (on Linux within 30 seconds, for desktops
-  that report the lock to systemd-logind, and for the lockers of Cinnamon, Xfce
-  and MATE, which the watcher asks itself).
+- Locking the screen always goes AFK (on Linux for desktops that report the lock
+  to systemd-logind, such as GNOME and KDE, and for the lockers of Cinnamon,
+  Xfce and MATE, which the watcher asks itself).
+- On Linux, a session behind another user's (or behind a text console) doesn't
+  count.
 - Playing only sound, such as music, does not count.
 - When the video or call ends, you become AFK from that moment, not from your
   last input. Events already stored are not changed.

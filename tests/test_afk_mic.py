@@ -201,14 +201,12 @@ class PactlEnvTests(unittest.TestCase):
                 host_env(), {"LD_LIBRARY_PATH": "/opt/lib", "LC_ALL": "C"}
             )
 
-    def test_packaged_watcher_restores_the_original_library_path(self):
-        env = {"LD_LIBRARY_PATH": "/tmp/_MEI1", "LD_LIBRARY_PATH_ORIG": "/opt/lib"}
+    def test_packaged_watcher_started_by_aw_qt_uses_neither_bundle(self):
+        env = {"LD_LIBRARY_PATH": "/tmp/_MEI1", "LD_LIBRARY_PATH_ORIG": "/tmp/_MEI0"}
         with patch.dict("os.environ", env, clear=True), patch.object(
             sys, "frozen", True, create=True
         ):
-            self.assertEqual(
-                host_env(), {"LD_LIBRARY_PATH": "/opt/lib", "LC_ALL": "C"}
-            )
+            self.assertEqual(host_env(), {"LC_ALL": "C"})
 
     def test_packaged_watcher_drops_a_library_path_it_set_itself(self):
         with patch.dict("os.environ", {"LD_LIBRARY_PATH": "/tmp/_MEI1"}, clear=True), patch.object(

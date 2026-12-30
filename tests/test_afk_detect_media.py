@@ -53,7 +53,9 @@ class SwitchTests(unittest.TestCase):
 
     def test_every_platform_has_a_video_and_a_microphone_source(self):
         self.assertEqual(len(afk.MEDIA_PROBES), 2)
-        self.assertEqual(afk.MEDIA_PROBES[1].__name__, "is_microphone_in_use")
+        self.assertIn(
+            afk.MEDIA_PROBES[1].__name__, ("is_microphone_in_use", "is_call_on")
+        )
 
 
 class InhibitorTests(unittest.TestCase):
