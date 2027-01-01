@@ -23,15 +23,16 @@ the poetry.lock file.
 
 ## Windows screen lock detection
 
-On Windows, the watcher treats an input desktop other than `Default` (normally
-`Winlogon` while locked), or access denied when reading it, as locked. This uses
-only read access to the current session's input desktop, without switching
-desktops or changing input handling. The existing AFK loop then reports AFK at
+On Windows, the watcher asks whether the session is locked. It also treats an
+input desktop other than `Default` (normally `Winlogon`), or access denied when
+reading it, as locked. The desktop alone would miss the lock screen with clock
+and picture (`LockApp.exe`), which is a window on `Default`. This only reads the
+state, without switching desktops or changing input handling. The existing AFK loop then reports AFK at
 lock detection even if a controller or other device keeps resetting idle time.
 
 A UAC prompt **on the secure desktop counts as locked/AFK** for its duration.
 If secure-desktop prompting is disabled and UAC stays on `Default`, the prompt
-alone does not trigger AFK. Other desktop-query errors fall back to ordinary
+alone does not trigger AFK. Other errors fall back to ordinary
 idle-time detection; an empty desktop name does not assert a lock either.
 
 To validate on Windows, run `python -u aw_watcher_afk/windows.py > lock-check.txt`
