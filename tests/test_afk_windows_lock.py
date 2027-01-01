@@ -3,10 +3,10 @@
 import ctypes
 import importlib.util
 from pathlib import Path
+import sys
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
-
 
 spec = importlib.util.spec_from_file_location(
     "windows_backend", Path(__file__).parents[1] / "aw_watcher_afk" / "windows.py"
@@ -27,9 +27,29 @@ class WindowsScreenLockTests(unittest.TestCase):
             GetUserObjectInformationW=Mock(side_effect=self.query_name),
             CloseDesktop=Mock(return_value=1),
         )
-        self.loader = self.start_patch(
-            patch.object(ctypes, "WinDLL", return_value=self.api, create=True)
+        # What WTSQuerySessionInformationW answers: WTSINFOEXW up to SessionFlags,
+        # which is 0 when locked, 1 when unlocked and -1 when Windows can't tell.
+        self.session = [1, 0, 2, 0, 1]
+        self.wts = SimpleNamespace(
+            WTSQuerySessionInformationW=Mock(side_effect=self.query_session),
+            WTSFreeMemory=Mock(),
         )
+        libraries = {"user32": self.api, "wtsapi32": self.wts}
+        self.loader = self.start_patch(
+            patch.object(
+                ctypes,
+                "WinDLL",
+                side_effect=lambda name, **kwargs: libraries[name],
+                create=True,
+            )
+        )
+        self.version = (10, 0, 22631)
+        self.start_patch(
+            patch.object(
+                sys, "getwindowsversion", side_effect=lambda: self.version, create=True
+            )
+        )
+        self.start_patch(patch.object(windows, "_failed_lock_checks", set()))
         self.start_patch(
             patch.object(
                 ctypes, "get_last_error", side_effect=lambda: self.error, create=True
@@ -40,6 +60,58 @@ class WindowsScreenLockTests(unittest.TestCase):
         result = patcher.start()
         self.addCleanup(patcher.stop)
         return result
+
+    def query_session(self, server, session, info_class, buffer, size):
+        self.assertEqual((server, session, info_class), (None, 0xFFFFFFFF, 25))
+        if self.session is None:
+            return 0
+        self.memory = (ctypes.c_int32 * len(self.session))(*self.session)
+        buffer._obj.value = ctypes.addressof(self.memory)
+        size._obj.value = ctypes.sizeof(self.memory)
+        return 1
+
+    def test_lock_screen_on_the_default_desktop_is_locked(self):
+        # Windows 10 and 11 show clock and picture (LockApp.exe) on Default.
+        self.session[4] = 0
+        self.assertEqual(self.name, "Default")
+        self.assertTrue(windows.is_screen_locked())
+        self.wts.WTSFreeMemory.assert_called_once()
+
+    def test_session_that_is_not_known_to_be_locked(self):
+        for session in ([1, 0, 2, 0, 1], [1, 0, 2, 0, -1], [0, 0, 2, 0, 0], [1], None):
+            with self.subTest(session=session):
+                self.session = session
+                self.wts.WTSFreeMemory.reset_mock()
+                self.assertFalse(windows.is_screen_locked())
+                self.assertEqual(
+                    self.wts.WTSFreeMemory.call_count, 0 if session is None else 1
+                )
+
+    def test_desktop_is_still_asked_when_the_session_check_fails(self):
+        self.wts.WTSQuerySessionInformationW.side_effect = AttributeError("no API")
+        self.name = "Winlogon"
+        with self.assertLogs(windows.logger, "ERROR"):
+            self.assertTrue(windows.is_screen_locked())
+
+    def test_windows_7_reports_the_lock_flag_the_wrong_way_round(self):
+        self.version = (6, 1, 7601)
+        self.session[4] = 0  # unlocked, on Windows 7
+        self.assertFalse(windows.is_screen_locked())
+        self.session[4] = 1
+        self.name = "Winlogon"
+        self.assertTrue(windows.is_screen_locked())
+
+    def test_one_failing_check_does_not_hide_the_other(self):
+        self.wts.WTSQuerySessionInformationW.side_effect = AttributeError("no API")
+        with self.assertLogs(windows.logger, "ERROR") as logs:
+            self.assertFalse(windows.is_screen_locked())
+            self.api.OpenInputDesktop.side_effect = AttributeError("no such API")
+            self.assertFalse(windows.is_screen_locked())
+            self.assertFalse(windows.is_screen_locked())
+        self.assertEqual(
+            [record.getMessage().split(": ")[1] for record in logs.records],
+            ["_session_is_locked", "_input_desktop_is_locked"],
+        )
 
     def query_name(self, desktop, index, buffer, size, needed):
         self.assertEqual(desktop, self.desktop)
@@ -120,7 +192,6 @@ class WindowsScreenLockTests(unittest.TestCase):
         self.api.CloseDesktop.assert_called_once_with(self.desktop)
 
     def test_any_error_means_unlocked_and_is_logged_once(self):
-        self.start_patch(patch.object(windows, "_lock_check_failed", False))
         self.api.OpenInputDesktop.side_effect = AttributeError("no such API")
         with self.assertLogs(windows.logger, "ERROR") as logs:
             self.assertFalse(windows.is_screen_locked())
@@ -129,7 +200,6 @@ class WindowsScreenLockTests(unittest.TestCase):
         self.assertIn("lock check failed", logs.records[0].getMessage())
 
     def test_loading_user32_failing_means_unlocked(self):
-        self.start_patch(patch.object(windows, "_lock_check_failed", True))
         self.loader.side_effect = OSError("no user32")
         self.assertFalse(windows.is_screen_locked())
 
