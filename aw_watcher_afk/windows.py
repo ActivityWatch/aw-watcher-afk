@@ -1,9 +1,10 @@
 import ctypes
 import logging
+import sys
 import time
 from ctypes import POINTER, Structure, c_ulonglong
 from ctypes.wintypes import BOOL, DWORD, HANDLE, LPVOID, UINT
-from typing import Optional
+from typing import Optional, Set
 
 ULONGLONG = c_ulonglong
 
@@ -16,8 +17,9 @@ _latest_input_tick: Optional[int] = None
 
 logger = logging.getLogger(__name__)
 
-# Set after the first failed lock check, so a lasting failure logs only once.
-_lock_check_failed = False
+# Names of the lock checks that have failed, so a lasting failure logs only once
+# and doesn't hide a failure of the other check.
+_failed_lock_checks: Set[str] = set()
 
 
 class LastInputInfo(Structure):
@@ -54,15 +56,14 @@ def is_screen_locked() -> bool:
     Any error answers 'not locked', so ordinary idle detection stays in charge:
     afk.py does not catch errors from this call, and one would end the watcher.
     """
-    global _lock_check_failed
     for check in (_session_is_locked, _input_desktop_is_locked):
         try:
             if check():
                 return True
         except Exception:
-            if not _lock_check_failed:
-                _lock_check_failed = True
-                logger.exception("Screen lock check failed; using idle time instead")
+            if check.__name__ not in _failed_lock_checks:
+                _failed_lock_checks.add(check.__name__)
+                logger.exception("Screen lock check failed: %s", check.__name__)
     return False
 
 
@@ -79,6 +80,11 @@ class _SessionInfoEx(Structure):
 
 def _session_is_locked() -> bool:
     """Ask Windows for the lock state of this session (Windows 8 and later)."""
+    # Windows 7 reports locked and unlocked the wrong way round. Its lock screen is
+    # on the Winlogon desktop, so the other check notices it.
+    if sys.getwindowsversion()[:2] < (6, 2):  # type: ignore[attr-defined]
+        return False
+
     wtsapi32 = ctypes.WinDLL("wtsapi32")  # type: ignore[attr-defined]
     wtsapi32.WTSQuerySessionInformationW.argtypes = [
         HANDLE,

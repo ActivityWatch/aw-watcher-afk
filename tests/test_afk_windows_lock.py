@@ -3,6 +3,7 @@
 import ctypes
 import importlib.util
 from pathlib import Path
+import sys
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -42,6 +43,13 @@ class WindowsScreenLockTests(unittest.TestCase):
                 create=True,
             )
         )
+        self.version = (10, 0, 22631)
+        self.start_patch(
+            patch.object(
+                sys, "getwindowsversion", side_effect=lambda: self.version, create=True
+            )
+        )
+        self.start_patch(patch.object(windows, "_failed_lock_checks", set()))
         self.start_patch(
             patch.object(
                 ctypes, "get_last_error", side_effect=lambda: self.error, create=True
@@ -80,11 +88,30 @@ class WindowsScreenLockTests(unittest.TestCase):
                 )
 
     def test_desktop_is_still_asked_when_the_session_check_fails(self):
-        self.start_patch(patch.object(windows, "_lock_check_failed", False))
         self.wts.WTSQuerySessionInformationW.side_effect = AttributeError("no API")
         self.name = "Winlogon"
         with self.assertLogs(windows.logger, "ERROR"):
             self.assertTrue(windows.is_screen_locked())
+
+    def test_windows_7_reports_the_lock_flag_the_wrong_way_round(self):
+        self.version = (6, 1, 7601)
+        self.session[4] = 0  # unlocked, on Windows 7
+        self.assertFalse(windows.is_screen_locked())
+        self.session[4] = 1
+        self.name = "Winlogon"
+        self.assertTrue(windows.is_screen_locked())
+
+    def test_one_failing_check_does_not_hide_the_other(self):
+        self.wts.WTSQuerySessionInformationW.side_effect = AttributeError("no API")
+        with self.assertLogs(windows.logger, "ERROR") as logs:
+            self.assertFalse(windows.is_screen_locked())
+            self.api.OpenInputDesktop.side_effect = AttributeError("no such API")
+            self.assertFalse(windows.is_screen_locked())
+            self.assertFalse(windows.is_screen_locked())
+        self.assertEqual(
+            [record.getMessage().split(": ")[1] for record in logs.records],
+            ["_session_is_locked", "_input_desktop_is_locked"],
+        )
 
     def query_name(self, desktop, index, buffer, size, needed):
         self.assertEqual(desktop, self.desktop)
@@ -165,7 +192,6 @@ class WindowsScreenLockTests(unittest.TestCase):
         self.api.CloseDesktop.assert_called_once_with(self.desktop)
 
     def test_any_error_means_unlocked_and_is_logged_once(self):
-        self.start_patch(patch.object(windows, "_lock_check_failed", False))
         self.api.OpenInputDesktop.side_effect = AttributeError("no such API")
         with self.assertLogs(windows.logger, "ERROR") as logs:
             self.assertFalse(windows.is_screen_locked())
@@ -174,7 +200,6 @@ class WindowsScreenLockTests(unittest.TestCase):
         self.assertIn("lock check failed", logs.records[0].getMessage())
 
     def test_loading_user32_failing_means_unlocked(self):
-        self.start_patch(patch.object(windows, "_lock_check_failed", True))
         self.loader.side_effect = OSError("no user32")
         self.assertFalse(windows.is_screen_locked())
 
