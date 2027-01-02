@@ -8,6 +8,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import test_afk_media
+
 spec = importlib.util.spec_from_file_location(
     "windows_backend", Path(__file__).parents[1] / "aw_watcher_afk" / "windows.py"
 )
@@ -123,6 +125,27 @@ class WindowsScreenLockTests(unittest.TestCase):
         self.assertGreaterEqual(size, needed._obj.value)
         buffer.value = self.name
         return 1
+
+    def test_locking_ends_presence_although_a_video_plays_on(self):
+        # The lock screen with clock and picture (session flag 0 on Default), and
+        # the sign-in prompt (Winlogon).
+        for flag, desktop in [(0, "Default"), (1, "Winlogon")]:
+            with self.subTest(desktop=desktop):
+                samples = []
+                for poll in range(120):
+                    locked = poll >= 60
+                    self.session[4] = flag if locked else 1
+                    self.name = desktop if locked else "Default"
+                    idle = 100.0 + test_afk_media.POLL_TIME * poll
+                    samples.append((idle, windows.is_screen_locked(), True))
+                loop = test_afk_media.MediaLoopTests()
+                pings = loop.run_loop(samples)
+                afk = [call for call in pings if call.args[0]]
+                self.assertFalse(any(call.args[0] for call in pings[:60]))
+                self.assertEqual(
+                    afk[0].kwargs["timestamp"], loop.at(60) + test_afk_media.MS
+                )
+                self.assertIs(pings[-1].args[0], True)
 
     def test_default_is_unlocked_and_other_desktops_are_locked(self):
         for name, locked in [
