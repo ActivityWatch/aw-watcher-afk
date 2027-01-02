@@ -1,9 +1,10 @@
 import ctypes
 import logging
+import sys
 import time
 from ctypes import POINTER, Structure, c_ulonglong
 from ctypes.wintypes import BOOL, DWORD, HANDLE, LPVOID, UINT
-from typing import TYPE_CHECKING, Iterator, Optional, Tuple
+from typing import TYPE_CHECKING, Iterator, Optional, Set, Tuple
 
 if TYPE_CHECKING:  # so that this file still runs on its own
     from .media import Probe
@@ -19,8 +20,9 @@ _latest_input_tick: Optional[int] = None
 
 logger = logging.getLogger(__name__)
 
-# Set after the first failed lock check, so a lasting failure logs only once.
-_lock_check_failed = False
+# Names of the lock checks that have failed, so a lasting failure logs only once
+# and doesn't hide a failure of the other check.
+_failed_lock_checks: Set[str] = set()
 
 
 class LastInputInfo(Structure):
@@ -48,19 +50,70 @@ def _getTickCount64() -> int:
 
 
 def is_screen_locked() -> bool:
-    """Treat a non-Default input desktop (including secure UAC) as locked.
+    """Whether Windows says the session is locked, or a secure desktop has the input.
+
+    The desktop alone is not enough: the lock screen with clock and picture
+    (LockApp.exe) is a window on the Default desktop. Winlogon only takes over
+    when somebody goes on to the sign-in prompt.
 
     Any error answers 'not locked', so ordinary idle detection stays in charge:
     afk.py does not catch errors from this call, and one would end the watcher.
     """
-    global _lock_check_failed
-    try:
-        return _input_desktop_is_locked()
-    except Exception:
-        if not _lock_check_failed:
-            _lock_check_failed = True
-            logger.exception("Screen lock check failed; treating screen as unlocked")
+    for check in (_session_is_locked, _input_desktop_is_locked):
+        try:
+            if check():
+                return True
+        except Exception:
+            if check.__name__ not in _failed_lock_checks:
+                _failed_lock_checks.add(check.__name__)
+                logger.exception("Screen lock check failed: %s", check.__name__)
+    return False
+
+
+class _SessionInfoEx(Structure):
+    # The start of WTSINFOEXW. Its union holds 64-bit times, so it begins at byte 8.
+    _fields_ = [
+        ("Level", ctypes.c_uint32),
+        ("_padding", ctypes.c_uint32),
+        ("SessionId", ctypes.c_uint32),
+        ("SessionState", ctypes.c_int),
+        ("SessionFlags", ctypes.c_int32),
+    ]
+
+
+def _session_is_locked() -> bool:
+    """Ask Windows for the lock state of this session (Windows 8 and later)."""
+    # Windows 7 reports locked and unlocked the wrong way round. Its lock screen is
+    # on the Winlogon desktop, so the other check notices it.
+    if sys.getwindowsversion()[:2] < (6, 2):  # type: ignore[attr-defined]
         return False
+
+    wtsapi32 = ctypes.WinDLL("wtsapi32")  # type: ignore[attr-defined]
+    wtsapi32.WTSQuerySessionInformationW.argtypes = [
+        HANDLE,
+        DWORD,
+        ctypes.c_int,
+        POINTER(LPVOID),
+        POINTER(DWORD),
+    ]
+    wtsapi32.WTSQuerySessionInformationW.restype = BOOL
+    wtsapi32.WTSFreeMemory.argtypes = [LPVOID]
+    wtsapi32.WTSFreeMemory.restype = None
+
+    buffer, size = LPVOID(), DWORD()
+    # This server, WTS_CURRENT_SESSION, WTSSessionInfoEx
+    if not wtsapi32.WTSQuerySessionInformationW(
+        None, 0xFFFFFFFF, 25, ctypes.byref(buffer), ctypes.byref(size)
+    ):
+        return False
+    try:
+        if not buffer.value or size.value < ctypes.sizeof(_SessionInfoEx):
+            return False
+        info = _SessionInfoEx.from_address(buffer.value)
+        # WTS_SESSIONSTATE_LOCK is 0, UNLOCK is 1, UNKNOWN is -1
+        return info.Level == 1 and info.SessionFlags == 0
+    finally:
+        wtsapi32.WTSFreeMemory(buffer)
 
 
 def _input_desktop_is_locked() -> bool:

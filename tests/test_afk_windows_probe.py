@@ -15,6 +15,13 @@ class WindowsProbeTests(unittest.TestCase):
         self.assertIsInstance(locked, bool)
         print(f"input desktop locked: {locked}")
 
+    def test_session_query_answers_without_raising(self):
+        from aw_watcher_afk.windows import _session_is_locked
+
+        locked = _session_is_locked()
+        self.assertIsInstance(locked, bool)
+        print(f"session locked: {locked}")
+
     def test_is_screen_locked_answers(self):
         from aw_watcher_afk.windows import is_screen_locked
 
